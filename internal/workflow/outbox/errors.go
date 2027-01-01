@@ -4,7 +4,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/raizeo/accordrail/internal/platform/logging"
+	"github.com/Raizeo/AccordRail/internal/platform/logging"
 )
 
 const maxLastErrorLen = 1024
