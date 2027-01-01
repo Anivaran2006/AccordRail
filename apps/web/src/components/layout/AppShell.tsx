@@ -27,6 +27,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { BrandMark, Modal } from "@/components/ui";
+import { SystemStatus } from "@/components/SystemStatus";
 import { formatDateTimeUTC } from "@/lib/format";
 import { useDemoStore } from "@/lib/store";
 import { useTheme } from "@/lib/theme";
@@ -388,6 +389,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="topbar-right">
+            <SystemStatus />
             <button
               type="button"
               className="search-trigger"

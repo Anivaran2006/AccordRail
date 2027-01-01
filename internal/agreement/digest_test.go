@@ -10,21 +10,23 @@ import (
 )
 
 const (
-	goldenCanonicalJSON = `{"format":"accordrail-agreement-version-v1","version_number":"1","effective_at":"2027-01-01T12:00:00Z","expires_at":"2027-12-31T23:59:59.123456789Z","currency_code":"USD","acceptance_criteria":"Meet ISO-9001 tolerances & pass QA <7d>","payment_term_days":"30","line_items":[{"description":"Widget — café grade","quantity":"100","amount_minor":"9223372036854775807","currency_code":"USD","delivery_deadline":"2027-02-01T09:30:00Z"},{"description":"Packaging & palletizing","quantity":"2","amount_minor":"1500","currency_code":"USD","delivery_deadline":null}]}`
-	goldenDigestHex     = "42ee2da47a106e01ae93906baa5a11ffae98d3fe1830b37d95f51875485f6366"
+	goldenCanonicalJSON = `{"format":"accordrail-agreement-version-v1","version_number":"1","effective_at":"2027-01-01T12:00:00Z","expires_at":"2027-12-31T23:59:59.123456789Z","currency_code":"USD","acceptance_criteria":"Meet ISO-9001 tolerances & pass QA <7d>","payment_term_days":"30","line_items":[{"line_id":"line-1","description":"Widget — café grade","quantity":"100","unit":"unit","amount_minor":"9223372036854775807","currency_code":"USD","delivery_deadline":"2027-02-01T09:30:00Z"},{"line_id":"line-2","description":"Packaging & palletizing","quantity":"2","unit":"pallet","amount_minor":"1500","currency_code":"USD","delivery_deadline":null}]}`
+	goldenDigestHex     = "423eb1536923576898bf8f54d7f44f08e225e6a8b4436142712ed8a74ccccdbd"
 )
 
 func goldenAgreementVersion(t *testing.T) AgreementVersion {
 	t.Helper()
-	item1 := mustLineItem(
+	item1 := mustLineItemWithID(
 		t,
+		"line-1",
 		"Widget — café grade",
 		100,
+		"unit",
 		math.MaxInt64,
 		"USD",
 		time.Date(2027, time.February, 1, 9, 30, 0, 0, time.UTC),
 	)
-	item2 := mustLineItem(t, "Packaging & palletizing", 2, 1500, "USD", time.Time{})
+	item2 := mustLineItemWithID(t, "line-2", "Packaging & palletizing", 2, "pallet", 1500, "USD", time.Time{})
 	terms := mustTerms(t, "USD", []LineItem{item1, item2}, "Meet ISO-9001 tolerances & pass QA <7d>", 30)
 	agreement := mustAgreement(t, VersionInput{
 		EffectiveAt: time.Date(2027, time.January, 1, 12, 0, 0, 0, time.UTC),
@@ -188,8 +190,8 @@ func TestDigestChangesOnEveryMaterialTermMutation(t *testing.T) {
 		{
 			name: "currency changed",
 			v: makeVersion(eff, exp, "EUR", []LineItem{
-				mustLineItem(t, item1.Description(), item1.Quantity(), item1.UnitPrice().AmountMinor(), "EUR", item1.DeliveryDeadline()),
-				mustLineItem(t, item2.Description(), item2.Quantity(), item2.UnitPrice().AmountMinor(), "EUR", item2.DeliveryDeadline()),
+				mustLineItemWithID(t, item1.LineID(), item1.Description(), item1.Quantity(), item1.Unit(), item1.UnitPrice().Amount(), "EUR", item1.DeliveryDeadline()),
+				mustLineItemWithID(t, item2.LineID(), item2.Description(), item2.Quantity(), item2.Unit(), item2.UnitPrice().Amount(), "EUR", item2.DeliveryDeadline()),
 			}, base.Terms().AcceptanceCriteria(), 30),
 		},
 		{
@@ -205,23 +207,37 @@ func TestDigestChangesOnEveryMaterialTermMutation(t *testing.T) {
 			v:    makeVersion(eff, exp, "USD", []LineItem{item2, item1}, base.Terms().AcceptanceCriteria(), 30),
 		},
 		{
+			name: "line item ID changed",
+			v: makeVersion(eff, exp, "USD", []LineItem{
+				mustLineItemWithID(t, "line-1b", item1.Description(), item1.Quantity(), item1.Unit(), item1.UnitPrice().Amount(), "USD", item1.DeliveryDeadline()),
+				item2,
+			}, base.Terms().AcceptanceCriteria(), 30),
+		},
+		{
+			name: "line item unit changed",
+			v: makeVersion(eff, exp, "USD", []LineItem{
+				mustLineItemWithID(t, item1.LineID(), item1.Description(), item1.Quantity(), "box", item1.UnitPrice().Amount(), "USD", item1.DeliveryDeadline()),
+				item2,
+			}, base.Terms().AcceptanceCriteria(), 30),
+		},
+		{
 			name: "line item description changed",
 			v: makeVersion(eff, exp, "USD", []LineItem{
-				mustLineItem(t, "Widget — cafe grade", item1.Quantity(), item1.UnitPrice().AmountMinor(), "USD", item1.DeliveryDeadline()),
+				mustLineItemWithID(t, item1.LineID(), "Widget — cafe grade", item1.Quantity(), item1.Unit(), item1.UnitPrice().Amount(), "USD", item1.DeliveryDeadline()),
 				item2,
 			}, base.Terms().AcceptanceCriteria(), 30),
 		},
 		{
 			name: "line item quantity changed",
 			v: makeVersion(eff, exp, "USD", []LineItem{
-				mustLineItem(t, item1.Description(), item1.Quantity()+1, item1.UnitPrice().AmountMinor(), "USD", item1.DeliveryDeadline()),
+				mustLineItemWithID(t, item1.LineID(), item1.Description(), item1.Quantity()+1, item1.Unit(), item1.UnitPrice().Amount(), "USD", item1.DeliveryDeadline()),
 				item2,
 			}, base.Terms().AcceptanceCriteria(), 30),
 		},
 		{
 			name: "line item amount minor changed",
 			v: makeVersion(eff, exp, "USD", []LineItem{
-				mustLineItem(t, item1.Description(), item1.Quantity(), math.MaxInt64-1, "USD", item1.DeliveryDeadline()),
+				mustLineItemWithID(t, item1.LineID(), item1.Description(), item1.Quantity(), item1.Unit(), math.MaxInt64-1, "USD", item1.DeliveryDeadline()),
 				item2,
 			}, base.Terms().AcceptanceCriteria(), 30),
 		},
@@ -229,7 +245,7 @@ func TestDigestChangesOnEveryMaterialTermMutation(t *testing.T) {
 			name: "line item delivery deadline set",
 			v: makeVersion(eff, exp, "USD", []LineItem{
 				item1,
-				mustLineItem(t, item2.Description(), item2.Quantity(), item2.UnitPrice().AmountMinor(), "USD", eff),
+				mustLineItemWithID(t, item2.LineID(), item2.Description(), item2.Quantity(), item2.Unit(), item2.UnitPrice().Amount(), "USD", eff),
 			}, base.Terms().AcceptanceCriteria(), 30),
 		},
 	}
@@ -244,7 +260,8 @@ func TestDigestChangesOnEveryMaterialTermMutation(t *testing.T) {
 }
 
 func TestDigestMonetaryEdgeCases(t *testing.T) {
-	amounts := []int64{math.MinInt64, -1, 0, 1, math.MaxInt64}
+	// Unit prices are non-negative under unified money.Money rules (#103).
+	amounts := []int64{0, 1, 1500, math.MaxInt64 - 1, math.MaxInt64}
 	seen := make(map[string]int64, len(amounts))
 	for _, amount := range amounts {
 		v := mustAgreement(t, VersionInput{

@@ -1,0 +1,30 @@
+{
+  "repo_name": "Raizeo/AccordRail",
+  "default_branch": "main",
+  "contributing_url": "https://github.com/Raizeo/AccordRail/blob/main/CONTRIBUTING.md",
+  "code_of_conduct_url": "https://github.com/Raizeo/AccordRail/blob/main/CODE_OF_CONDUCT.md",
+  "swoc_label": "SWoC27",
+  "difficulty_labels": ["easy", "medium", "hard"],
+  "excluded_labels": ["duplicate", "invalid", "wontfix", "question"],
+  "require_eligible_label": false,
+  "allow_non_swoc_contributors": true,
+  "max_active_assignments": 3,
+  "maintainers": ["Raizeo"],
+  "maintainer_associations": ["OWNER", "MEMBER", "COLLABORATOR"],
+  "maintainer_permissions": ["admin", "maintain", "write"],
+  "inactivity": {
+    "first_reminder_days": 5,
+    "second_reminder_days": 8,
+    "maintainer_notify_days": 10,
+    "auto_release_enabled": false,
+    "auto_release_days": 14,
+    "min_substantive_comment_chars": 25
+  },
+  "dashboard": {
+    "enabled": false,
+    "output_dir": "contributor-dashboard",
+    "title": "AccordRail Contributor Activity"
+  },
+  "dry_run": false,
+  "natural_language_claims": true
+}

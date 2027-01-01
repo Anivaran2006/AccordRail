@@ -141,8 +141,10 @@ type canonicalVersionV1 struct {
 }
 
 type canonicalLineItem struct {
+	LineID           string  `json:"line_id"`
 	Description      string  `json:"description"`
 	Quantity         string  `json:"quantity"`
+	Unit             string  `json:"unit"`
 	AmountMinor      string  `json:"amount_minor"`
 	CurrencyCode     string  `json:"currency_code"`
 	DeliveryDeadline *string `json:"delivery_deadline"`
@@ -165,10 +167,12 @@ func (v AgreementVersion) CanonicalBytes() ([]byte, error) {
 	items := make([]canonicalLineItem, len(v.terms.lineItems))
 	for i, item := range v.terms.lineItems {
 		items[i] = canonicalLineItem{
+			LineID:           item.lineID,
 			Description:      item.description,
 			Quantity:         strconv.FormatInt(item.quantity, 10),
-			AmountMinor:      strconv.FormatInt(item.unitPrice.amountMinor, 10),
-			CurrencyCode:     item.unitPrice.currencyCode,
+			Unit:             item.unit,
+			AmountMinor:      strconv.FormatInt(item.unitPrice.Amount(), 10),
+			CurrencyCode:     item.unitPrice.Currency().Code(),
 			DeliveryDeadline: formatOptionalUTC(item.deliveryDeadline),
 		}
 	}
@@ -178,7 +182,7 @@ func (v AgreementVersion) CanonicalBytes() ([]byte, error) {
 		VersionNumber:      strconv.FormatInt(v.number, 10),
 		EffectiveAt:        v.effectiveAt.UTC().Format(time.RFC3339Nano),
 		ExpiresAt:          formatOptionalUTC(v.expiresAt),
-		CurrencyCode:       v.terms.currencyCode,
+		CurrencyCode:       v.terms.currency.Code(),
 		AcceptanceCriteria: v.terms.acceptanceCriteria,
 		PaymentTermDays:    strconv.FormatInt(v.terms.paymentTermDays, 10),
 		LineItems:          items,

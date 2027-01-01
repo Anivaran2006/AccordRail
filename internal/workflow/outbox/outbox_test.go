@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestRetryPolicyNextDelay(t *testing.T) {
@@ -90,6 +91,12 @@ func TestSanitizeError(t *testing.T) {
 	}
 	if !strings.HasSuffix(truncated, "...") {
 		t.Fatalf("expected truncated error to end with ellipsis, got %q", truncated[len(truncated)-10:])
+	}
+
+	utf8Long := errors.New(strings.Repeat("é", maxLastErrorLen))
+	utf8Truncated := sanitizeError(utf8Long)
+	if len(utf8Truncated) > maxLastErrorLen || !utf8.ValidString(utf8Truncated) || !strings.HasSuffix(utf8Truncated, "...") {
+		t.Fatalf("sanitizeError UTF-8 truncation invalid: len=%d valid=%v", len(utf8Truncated), utf8.ValidString(utf8Truncated))
 	}
 }
 

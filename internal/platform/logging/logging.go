@@ -1,12 +1,18 @@
 package logging
 
 import (
+	"io"
 	"log/slog"
 	"os"
 )
 
-// New creates a JSON logger with a validated level.
+// New creates a JSON logger with secret redaction writing to stdout.
 func New(level string) *slog.Logger {
+	return NewWithWriter(os.Stdout, level)
+}
+
+// NewWithWriter creates a JSON logger with secret redaction writing to w.
+func NewWithWriter(w io.Writer, level string) *slog.Logger {
 	var value slog.Level
 	switch level {
 	case "debug":
@@ -18,5 +24,9 @@ func New(level string) *slog.Logger {
 	default:
 		value = slog.LevelInfo
 	}
-	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: value}))
+	opts := &slog.HandlerOptions{
+		Level:       value,
+		ReplaceAttr: redactAttr,
+	}
+	return slog.New(slog.NewJSONHandler(w, opts))
 }

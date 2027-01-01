@@ -15,6 +15,10 @@ var (
 	ErrInvalidTransition = errors.New("invalid agreement status transition")
 	// ErrInvalidVersion indicates invalid version terms, dates, or numbering.
 	ErrInvalidVersion = errors.New("invalid agreement version")
+	// ErrAmendmentNotAllowed indicates an agreement lifecycle state that forbids amendments.
+	ErrAmendmentNotAllowed = errors.New("agreement amendment not allowed")
+	// ErrDuplicateLineItemID indicates repeated line-item identifiers within one Terms snapshot.
+	ErrDuplicateLineItemID = errors.New("duplicate agreement line item ID")
 	// ErrVersionNotFound indicates that the requested version number is absent.
 	ErrVersionNotFound = errors.New("agreement version not found")
 )

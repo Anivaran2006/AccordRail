@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"time"
 )
@@ -14,6 +15,10 @@ type Pinger interface {
 
 // NewServer builds the initial operational API surface.
 func NewServer(pool Pinger) *http.Server {
+	return newServer(pool, slog.Default())
+}
+
+func newServer(pool Pinger, logger *slog.Logger) *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -31,7 +36,8 @@ func NewServer(pool Pinger) *http.Server {
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	})
-	return &http.Server{Addr: "", Handler: requestID(mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	handler := securityHeaders(recoverPanic(logger)(requestID(interceptMuxErrors(mux))))
+	return &http.Server{Addr: "", Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

@@ -1,0 +1,105 @@
+openapi: 3.1.0
+info:
+  title: AccordRail operational API
+  version: 0.1.0
+  description: HTTP liveness and dependency readiness probes.
+components:
+  schemas:
+    RequestID:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[A-Za-z0-9._:-]+$'
+  parameters:
+    RequestID:
+      name: X-Request-ID
+      in: header
+      description: Optional diagnostic ID. Invalid values are ignored without rejecting the probe.
+      schema:
+        $ref: '#/components/schemas/RequestID'
+  headers:
+    EchoID:
+      description: Echoed unchanged only if a valid request ID was supplied.
+      schema:
+        $ref: '#/components/schemas/RequestID'
+paths:
+  /healthz:
+    get:
+      operationId: healthz
+      summary: Check HTTP liveness
+      parameters:
+        - $ref: '#/components/parameters/RequestID'
+      responses:
+        '200':
+          description: Process is responding.
+          headers:
+            X-Content-Type-Options:
+              required: true
+              schema:
+                type: string
+                const: nosniff
+            X-Request-ID:
+              $ref: '#/components/headers/EchoID'
+          content:
+            'application/json; charset=utf-8':
+              schema:
+                type: object
+                required: [status]
+                additionalProperties: false
+                properties:
+                  status:
+                    type: string
+                    const: ok
+              example:
+                status: ok
+  /readyz:
+    get:
+      operationId: readyz
+      summary: Check dependency readiness
+      parameters:
+        - $ref: '#/components/parameters/RequestID'
+      responses:
+        '200':
+          description: Dependency ping succeeded.
+          headers:
+            X-Content-Type-Options:
+              required: true
+              schema:
+                type: string
+                const: nosniff
+            X-Request-ID:
+              $ref: '#/components/headers/EchoID'
+          content:
+            'application/json; charset=utf-8':
+              schema:
+                type: object
+                required: [status]
+                additionalProperties: false
+                properties:
+                  status:
+                    type: string
+                    const: ready
+              example:
+                status: ready
+        '503':
+          description: Dependency is absent or ping failed. The ping context has a two-second timeout.
+          headers:
+            X-Content-Type-Options:
+              required: true
+              schema:
+                type: string
+                const: nosniff
+            X-Request-ID:
+              $ref: '#/components/headers/EchoID'
+          content:
+            'application/json; charset=utf-8':
+              schema:
+                type: object
+                required: [status]
+                additionalProperties: false
+                properties:
+                  status:
+                    type: string
+                    const: not_ready
+              example:
+                status: not_ready
