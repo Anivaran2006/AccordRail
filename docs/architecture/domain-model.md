@@ -205,6 +205,7 @@ The initial agreement domain implementation enforces these invariants:
 - Lifecycle transitions are `DRAFT` to `PROPOSED`, `PROPOSED` to `ACTIVE`, and `ACTIVE` to `EXPIRED` or `TERMINATED`. `EXPIRED` and `TERMINATED` are terminal states.
 - A version requires an effective timestamp. Its expiration timestamp is optional and, when present, must not precede the effective timestamp.
 - Effective, expiration, and delivery-deadline timestamps are normalized to UTC.
+- Each created version carries a versioned canonical SHA-256 content digest (`accordrail-agreement-version-v1`) covering its snapshot fields for tamper detection. This digest verifies integrity only and is not a digital signature or proof of non-repudiation.
 
 ## 5. Commercial Transaction Domain
 
