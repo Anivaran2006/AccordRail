@@ -10,9 +10,13 @@ import (
 const maxLastErrorLen = 1024
 
 var (
+	// ErrIdempotencyConflict is returned when an idempotency key is reused with different event data.
 	ErrIdempotencyConflict = errors.New("outbox idempotency key conflict")
+	// ErrLeaseLost is returned when an event's processing lease is no longer owned by the worker.
 	ErrLeaseLost = errors.New("outbox processing lease lost")
+	// ErrNoHandler is returned when no handler is registered for an event type.
 	ErrNoHandler = errors.New("no outbox handler registered for event type")
+	// ErrInvalidEvent is returned when an event fails validation before insertion.
 	ErrInvalidEvent = errors.New("invalid outbox event")
 )
 
