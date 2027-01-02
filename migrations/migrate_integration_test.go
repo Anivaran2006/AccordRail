@@ -330,3 +330,101 @@ func TestDownRollsBackAfterLedgerDeleteBeforeCommit(t *testing.T) {
 		t.Fatalf("ledger after rolled-back Down() = %v, want %v", got, want)
 	}
 }
+
+func TestUpRecordsChecksumsAndDetectsDriftBeforeNextMigration(t *testing.T) {
+	t.Parallel()
+	pool := openIsolatedMigrationPool(t)
+	ctx := context.Background()
+
+	fsysV1 := fstest.MapFS{
+		"0001_first.up.sql":   {Data: []byte("CREATE TABLE probe_v1 (id integer PRIMARY KEY);\n")},
+		"0001_first.down.sql": {Data: []byte("DROP TABLE IF EXISTS probe_v1;")},
+	}
+	if err := up(ctx, pool, fsysV1, nil); err != nil {
+		t.Fatalf("initial up() error = %v", err)
+	}
+
+	var stored string
+	if err := pool.QueryRow(ctx, `SELECT checksum FROM accordrail_schema_migrations WHERE version = $1`, "0001_first.up.sql").Scan(&stored); err != nil {
+		t.Fatalf("query stored checksum: %v", err)
+	}
+	if want := checksumBytes(fsysV1["0001_first.up.sql"].Data); stored != want {
+		t.Fatalf("stored checksum = %q, want %q", stored, want)
+	}
+
+	fsysDrifted := fstest.MapFS{
+		"0001_first.up.sql":    {Data: []byte("CREATE TABLE probe_v1 (id bigint PRIMARY KEY);\n")},
+		"0001_first.down.sql":  {Data: []byte("DROP TABLE IF EXISTS probe_v1;")},
+		"0002_second.up.sql":   {Data: []byte("CREATE TABLE probe_v2 (id integer PRIMARY KEY);\n")},
+		"0002_second.down.sql": {Data: []byte("DROP TABLE IF EXISTS probe_v2;")},
+	}
+	err := up(ctx, pool, fsysDrifted, nil)
+	if err == nil {
+		t.Fatal("expected up() error on drifted migration")
+	}
+	if !strings.Contains(err.Error(), "0001_first.up.sql") {
+		t.Fatalf("up() error = %q, want drifted version listed", err.Error())
+	}
+	if objectExists(ctx, t, pool, "probe_v2") {
+		t.Fatal("expected 0002_second.up.sql not to be applied after drift detection")
+	}
+
+	if _, err := verify(ctx, pool, fsysDrifted, false); err == nil {
+		t.Fatal("expected verify() error on drifted migration")
+	}
+}
+
+func TestStatusIsReadOnlyOnEmptyAndLegacySchema(t *testing.T) {
+	t.Parallel()
+	pool := openIsolatedMigrationPool(t)
+	ctx := context.Background()
+
+	fsys := fstest.MapFS{
+		"0001_legacy.up.sql":   {Data: []byte("CREATE TABLE probe_legacy (id integer PRIMARY KEY);\n")},
+		"0001_legacy.down.sql": {Data: []byte("DROP TABLE IF EXISTS probe_legacy;")},
+	}
+
+	// On an empty schema, status must not create accordrail_schema_migrations.
+	records, err := status(ctx, pool, fsys)
+	if err != nil {
+		t.Fatalf("status() on empty schema error = %v", err)
+	}
+	if len(records) != 1 || records[0].State != StatePending {
+		t.Fatalf("status() on empty schema = %#v, want single pending migration", records)
+	}
+	if objectExists(ctx, t, pool, "accordrail_schema_migrations") {
+		t.Fatal("status() must not create accordrail_schema_migrations")
+	}
+
+	// Simulate a legacy ledger without the checksum column.
+	if _, err := pool.Exec(ctx, `CREATE TABLE accordrail_schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		t.Fatalf("create legacy ledger: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO accordrail_schema_migrations (version) VALUES ('0001_legacy.up.sql')`); err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+
+	records, err = status(ctx, pool, fsys)
+	if err != nil {
+		t.Fatalf("status() on legacy schema error = %v", err)
+	}
+	if len(records) != 1 || records[0].State != StateUnrecordedChecksum {
+		t.Fatalf("status() on legacy schema = %#v, want unrecorded_checksum", records)
+	}
+
+	updated, err := backfillChecksums(ctx, pool, fsys)
+	if err != nil {
+		t.Fatalf("backfillChecksums() error = %v", err)
+	}
+	if updated != 1 {
+		t.Fatalf("backfillChecksums() updated = %d, want 1", updated)
+	}
+
+	records, err = verify(ctx, pool, fsys, true)
+	if err != nil {
+		t.Fatalf("verify() after backfill error = %v", err)
+	}
+	if len(records) != 1 || records[0].State != StateApplied {
+		t.Fatalf("status after backfill = %#v, want applied", records)
+	}
+}
