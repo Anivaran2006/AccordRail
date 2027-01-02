@@ -22,6 +22,17 @@ var (
 
 	// ErrInvalidEvent is returned when NewEvent fails validation before database insert.
 	ErrInvalidEvent = errors.New("invalid outbox event")
+
+	// ErrNotFound is returned when the requested outbox event does not exist.
+	ErrNotFound = errors.New("outbox event not found")
+
+	// ErrNotDeadLetter is returned when a replay is requested for an event that is
+	// not currently in dead_letter status.
+	ErrNotDeadLetter = errors.New("outbox event is not in dead_letter status")
+
+	// ErrInvalidReplayRequest is returned when a replay request is missing required
+	// operator identity or reason metadata.
+	ErrInvalidReplayRequest = errors.New("invalid outbox replay request")
 )
 
 // sanitizeError converts an error into a bounded, single-line, redacted summary
