@@ -1,6 +1,37 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func setBaseEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/accordrail?sslmode=disable")
+	t.Setenv("ACCORDRAIL_ENV", "")
+	t.Setenv("HTTP_ADDR", "")
+	t.Setenv("LOG_LEVEL", "")
+	t.Setenv("METRICS_ENABLED", "")
+	t.Setenv("WORKER_METRICS_ADDR", "")
+	t.Setenv("DB_MAX_CONNS", "")
+	t.Setenv("DB_MIN_CONNS", "")
+	t.Setenv("DB_MAX_CONN_LIFETIME", "")
+	t.Setenv("DB_MAX_CONN_IDLE_TIME", "")
+	t.Setenv("DB_CONNECT_TIMEOUT", "")
+	t.Setenv("DB_STATEMENT_TIMEOUT", "")
+	t.Setenv("DB_LOCK_TIMEOUT", "")
+	t.Setenv("DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT", "")
+	t.Setenv("WORKER_ID", "")
+	t.Setenv("WORKER_BATCH_SIZE", "")
+	t.Setenv("WORKER_MAX_CONCURRENCY", "")
+	t.Setenv("WORKER_POLL_INTERVAL", "")
+	t.Setenv("WORKER_LEASE_DURATION", "")
+	t.Setenv("WORKER_HANDLER_TIMEOUT", "")
+	t.Setenv("WORKER_SHUTDOWN_GRACE", "")
+	t.Setenv("WORKER_RETRY_BASE_DELAY", "")
+	t.Setenv("WORKER_RETRY_MAX_DELAY", "")
+}
 
 func TestLoadValidConfig(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/accordrail?sslmode=disable")
@@ -108,6 +139,10 @@ func TestLoadRejectsInvalidInputs(t *testing.T) {
 		{name: "missing host", dbURL: "postgres://user:pass@/db", addr: ":8080", level: "info"},
 		{name: "invalid addr format", dbURL: "postgres://user:pass@localhost:5432/db", addr: "localhost", level: "info"},
 		{name: "non-numeric port", dbURL: "postgres://user:pass@localhost:5432/db", addr: ":http", level: "info"},
+		{name: "port zero", dbURL: "postgres://user:pass@localhost:5432/db", addr: ":0", level: "info"},
+		{name: "negative port", dbURL: "postgres://user:pass@localhost:5432/db", addr: ":-1", level: "info"},
+		{name: "port above 65535", dbURL: "postgres://user:pass@localhost:5432/db", addr: ":65536", level: "info"},
+		{name: "empty port after colon", dbURL: "postgres://user:pass@localhost:5432/db", addr: ":", level: "info"},
 		{name: "invalid log level", dbURL: "postgres://user:pass@localhost:5432/db", addr: ":8080", level: "trace"},
 	}
 
@@ -116,6 +151,148 @@ func TestLoadRejectsInvalidInputs(t *testing.T) {
 			t.Setenv("DATABASE_URL", tc.dbURL)
 			t.Setenv("HTTP_ADDR", tc.addr)
 			t.Setenv("LOG_LEVEL", tc.level)
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load() error = nil for %s, want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestLoadDatabaseAndWorkerDefaults(t *testing.T) {
+	setBaseEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Database.MaxConns != 0 || cfg.Database.MinConns != 0 || cfg.Database.MaxConnLifetime != 0 || cfg.Database.ConnectTimeout != 0 {
+		t.Fatalf("unexpected database defaults: %#v", cfg.Database)
+	}
+	if cfg.Database.MaxConnIdleTime != 5*time.Minute {
+		t.Fatalf("MaxConnIdleTime = %v, want 5m", cfg.Database.MaxConnIdleTime)
+	}
+	if cfg.Database.StatementTimeout != 0 || cfg.Database.LockTimeout != 0 || cfg.Database.IdleInTransactionSessionTimeout != 0 {
+		t.Fatalf("unexpected database timeout defaults: %#v", cfg.Database)
+	}
+	if cfg.Worker.ID != "" || cfg.Worker.BatchSize != 16 || cfg.Worker.MaxConcurrency != 16 {
+		t.Fatalf("unexpected worker sizing defaults: %#v", cfg.Worker)
+	}
+	if cfg.Worker.PollInterval != time.Second || cfg.Worker.LeaseDuration != 30*time.Second || cfg.Worker.HandlerTimeout != 20*time.Second || cfg.Worker.ShutdownGrace != 15*time.Second {
+		t.Fatalf("unexpected worker timing defaults: %#v", cfg.Worker)
+	}
+	if cfg.Worker.RetryBaseDelay != time.Second || cfg.Worker.RetryMaxDelay != 5*time.Minute {
+		t.Fatalf("unexpected worker retry defaults: %#v", cfg.Worker)
+	}
+}
+
+func TestLoadDatabaseConfigOverridesAndValidation(t *testing.T) {
+	t.Run("valid overrides", func(t *testing.T) {
+		setBaseEnv(t)
+		t.Setenv("DB_MAX_CONNS", "25")
+		t.Setenv("DB_MIN_CONNS", "5")
+		t.Setenv("DB_MAX_CONN_LIFETIME", "30m")
+		t.Setenv("DB_MAX_CONN_IDLE_TIME", "10m")
+		t.Setenv("DB_CONNECT_TIMEOUT", "3s")
+		t.Setenv("DB_STATEMENT_TIMEOUT", "5s")
+		t.Setenv("DB_LOCK_TIMEOUT", "2s")
+		t.Setenv("DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT", "15s")
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Database.MaxConns != 25 || cfg.Database.MinConns != 5 {
+			t.Fatalf("pool bounds = %d/%d, want 25/5", cfg.Database.MaxConns, cfg.Database.MinConns)
+		}
+		if cfg.Database.MaxConnLifetime != 30*time.Minute || cfg.Database.MaxConnIdleTime != 10*time.Minute || cfg.Database.ConnectTimeout != 3*time.Second {
+			t.Fatalf("pool durations = %#v", cfg.Database)
+		}
+		if cfg.Database.StatementTimeout != 5*time.Second || cfg.Database.LockTimeout != 2*time.Second || cfg.Database.IdleInTransactionSessionTimeout != 15*time.Second {
+			t.Fatalf("pg timeouts = %#v", cfg.Database)
+		}
+	})
+
+	invalid := []struct {
+		name string
+		env  map[string]string
+	}{
+		{name: "non-int max conns", env: map[string]string{"DB_MAX_CONNS": "abc"}},
+		{name: "negative max conns", env: map[string]string{"DB_MAX_CONNS": "-1"}},
+		{name: "negative min conns", env: map[string]string{"DB_MIN_CONNS": "-1"}},
+		{name: "min exceeds max", env: map[string]string{"DB_MAX_CONNS": "4", "DB_MIN_CONNS": "5"}},
+		{name: "invalid lifetime", env: map[string]string{"DB_MAX_CONN_LIFETIME": "soon"}},
+		{name: "negative idle time", env: map[string]string{"DB_MAX_CONN_IDLE_TIME": "-1s"}},
+		{name: "negative connect timeout", env: map[string]string{"DB_CONNECT_TIMEOUT": "-1s"}},
+		{name: "negative statement timeout", env: map[string]string{"DB_STATEMENT_TIMEOUT": "-1s"}},
+		{name: "sub-ms statement timeout", env: map[string]string{"DB_STATEMENT_TIMEOUT": "500us"}},
+		{name: "sub-ms lock timeout", env: map[string]string{"DB_LOCK_TIMEOUT": "100us"}},
+		{name: "sub-ms idle in tx timeout", env: map[string]string{"DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT": "1us"}},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			setBaseEnv(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			_, err := Load()
+			if err == nil {
+				t.Fatalf("Load() error = nil for %s, want error", tc.name)
+			}
+			if strings.Contains(err.Error(), "pass") {
+				t.Fatalf("Load() error leaked credential: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadWorkerConfigOverridesAndValidation(t *testing.T) {
+	t.Run("valid overrides", func(t *testing.T) {
+		setBaseEnv(t)
+		t.Setenv("WORKER_ID", "worker-a")
+		t.Setenv("WORKER_BATCH_SIZE", "32")
+		t.Setenv("WORKER_MAX_CONCURRENCY", "8")
+		t.Setenv("WORKER_POLL_INTERVAL", "2s")
+		t.Setenv("WORKER_LEASE_DURATION", "1m")
+		t.Setenv("WORKER_HANDLER_TIMEOUT", "45s")
+		t.Setenv("WORKER_SHUTDOWN_GRACE", "20s")
+		t.Setenv("WORKER_RETRY_BASE_DELAY", "2s")
+		t.Setenv("WORKER_RETRY_MAX_DELAY", "2m")
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.Worker.ID != "worker-a" || cfg.Worker.BatchSize != 32 || cfg.Worker.MaxConcurrency != 8 {
+			t.Fatalf("worker sizing = %#v", cfg.Worker)
+		}
+		if cfg.Worker.PollInterval != 2*time.Second || cfg.Worker.LeaseDuration != time.Minute || cfg.Worker.HandlerTimeout != 45*time.Second || cfg.Worker.ShutdownGrace != 20*time.Second {
+			t.Fatalf("worker timings = %#v", cfg.Worker)
+		}
+		if cfg.Worker.RetryBaseDelay != 2*time.Second || cfg.Worker.RetryMaxDelay != 2*time.Minute {
+			t.Fatalf("worker retry = %#v", cfg.Worker)
+		}
+	})
+
+	invalid := []struct {
+		name string
+		env  map[string]string
+	}{
+		{name: "zero batch size", env: map[string]string{"WORKER_BATCH_SIZE": "0"}},
+		{name: "negative concurrency", env: map[string]string{"WORKER_MAX_CONCURRENCY": "-2"}},
+		{name: "non-int batch size", env: map[string]string{"WORKER_BATCH_SIZE": "many"}},
+		{name: "zero poll interval", env: map[string]string{"WORKER_POLL_INTERVAL": "0s"}},
+		{name: "invalid lease duration", env: map[string]string{"WORKER_LEASE_DURATION": "forever"}},
+		{name: "handler timeout equals lease", env: map[string]string{"WORKER_LEASE_DURATION": "30s", "WORKER_HANDLER_TIMEOUT": "30s"}},
+		{name: "handler timeout exceeds lease", env: map[string]string{"WORKER_LEASE_DURATION": "30s", "WORKER_HANDLER_TIMEOUT": "31s"}},
+		{name: "shutdown grace equals lease", env: map[string]string{"WORKER_LEASE_DURATION": "30s", "WORKER_SHUTDOWN_GRACE": "30s"}},
+		{name: "zero retry base delay", env: map[string]string{"WORKER_RETRY_BASE_DELAY": "0s"}},
+		{name: "retry base exceeds max", env: map[string]string{"WORKER_RETRY_BASE_DELAY": "10s", "WORKER_RETRY_MAX_DELAY": "5s"}},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			setBaseEnv(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
 			if _, err := Load(); err == nil {
 				t.Fatalf("Load() error = nil for %s, want error", tc.name)
 			}
