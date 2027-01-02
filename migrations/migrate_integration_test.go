@@ -126,9 +126,12 @@ func TestUpAndDownEmbeddedMigrationsCommit(t *testing.T) {
 	if err := Up(ctx, pool); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	wantBoth := []string{"0001_platform_metadata.up.sql", "0002_transactional_outbox.up.sql"}
-	if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, wantBoth) {
-		t.Fatalf("ledger after Up = %v, want %v", got, wantBoth)
+	versions, err := listUpMigrations(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, versions) {
+		t.Fatalf("ledger after Up = %v, want %v", got, versions)
 	}
 	for _, obj := range []string{"outbox_events", "idx_outbox_events_claimable", "idx_outbox_events_stale_lease"} {
 		if !objectExists(ctx, t, pool, obj) {
@@ -140,30 +143,46 @@ func TestUpAndDownEmbeddedMigrationsCommit(t *testing.T) {
 	if err := Up(ctx, pool); err != nil {
 		t.Fatalf("second Up() error = %v", err)
 	}
-	if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, wantBoth) {
-		t.Fatalf("ledger after second Up = %v, want %v", got, wantBoth)
+	if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, versions) {
+		t.Fatalf("ledger after second Up = %v, want %v", got, versions)
 	}
 
-	// First Down() rolls back 0002 completely.
+	rollbackToOutbox(t, pool, versions)
+	// The remaining two migrations create the metadata and outbox tables.
 	if err := Down(ctx, pool); err != nil {
-		t.Fatalf("first Down() error = %v", err)
+		t.Fatalf("outbox Down() error = %v", err)
 	}
-	wantOne := []string{"0001_platform_metadata.up.sql"}
-	if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, wantOne) {
-		t.Fatalf("ledger after first Down = %v, want %v", got, wantOne)
+	if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, versions[:1]) {
+		t.Fatalf("ledger after outbox Down = %v, want %v", got, versions[:1])
 	}
 	for _, obj := range []string{"outbox_events", "idx_outbox_events_claimable", "idx_outbox_events_stale_lease"} {
 		if objectExists(ctx, t, pool, obj) {
-			t.Fatalf("expected %s to be absent after first Down()", obj)
+			t.Fatalf("expected %s to be absent after outbox Down()", obj)
 		}
 	}
-
-	// Second Down() rolls back 0001.
 	if err := Down(ctx, pool); err != nil {
-		t.Fatalf("second Down() error = %v", err)
+		t.Fatalf("metadata Down() error = %v", err)
 	}
 	if got := ledgerVersions(ctx, t, pool); len(got) != 0 {
-		t.Fatalf("ledger after second Down = %v, want empty", got)
+		t.Fatalf("ledger after final Down = %v, want empty", got)
+	}
+}
+
+// Leave the transactional outbox at the head so its rollback and failpoints
+// are exercised even as new embedded migrations are added.
+func rollbackToOutbox(t *testing.T, pool *pgxpool.Pool, versions []string) {
+	t.Helper()
+	if len(versions) < 2 || versions[0] != "0001_platform_metadata.up.sql" || versions[1] != "0002_transactional_outbox.up.sql" {
+		t.Fatalf("missing metadata or outbox migration at start of ledger: %v", versions)
+	}
+	ctx := context.Background()
+	for i := len(versions) - 1; i >= 2; i-- {
+		if err := Down(ctx, pool); err != nil {
+			t.Fatalf("Down(%s): %v", versions[i], err)
+		}
+		if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, versions[:i]) {
+			t.Fatalf("ledger after rolling back %s = %v, want %v", versions[i], got, versions[:i])
+		}
 	}
 }
 
@@ -259,6 +278,7 @@ func TestDownRollsBackAfterExecBeforeLedgerDelete(t *testing.T) {
 		t.Fatalf("Up() error = %v", err)
 	}
 
+	rollbackToOutbox(t, pool, ledgerVersions(ctx, t, pool))
 	sentinel := errors.New("failpoint after down exec")
 	err := down(ctx, pool, files, func(stage migrationStage, version string) error {
 		if stage == migrationAfterExec && version == "0002_transactional_outbox.up.sql" {
@@ -289,6 +309,7 @@ func TestDownRollsBackAfterLedgerDeleteBeforeCommit(t *testing.T) {
 		t.Fatalf("Up() error = %v", err)
 	}
 
+	rollbackToOutbox(t, pool, ledgerVersions(ctx, t, pool))
 	sentinel := errors.New("failpoint after ledger delete")
 	err := down(ctx, pool, files, func(stage migrationStage, version string) error {
 		if stage == migrationAfterLedger && version == "0002_transactional_outbox.up.sql" {
@@ -307,5 +328,103 @@ func TestDownRollsBackAfterLedgerDeleteBeforeCommit(t *testing.T) {
 	want := []string{"0001_platform_metadata.up.sql", "0002_transactional_outbox.up.sql"}
 	if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, want) {
 		t.Fatalf("ledger after rolled-back Down() = %v, want %v", got, want)
+	}
+}
+
+func TestUpRecordsChecksumsAndDetectsDriftBeforeNextMigration(t *testing.T) {
+	t.Parallel()
+	pool := openIsolatedMigrationPool(t)
+	ctx := context.Background()
+
+	fsysV1 := fstest.MapFS{
+		"0001_first.up.sql":   {Data: []byte("CREATE TABLE probe_v1 (id integer PRIMARY KEY);\n")},
+		"0001_first.down.sql": {Data: []byte("DROP TABLE IF EXISTS probe_v1;")},
+	}
+	if err := up(ctx, pool, fsysV1, nil); err != nil {
+		t.Fatalf("initial up() error = %v", err)
+	}
+
+	var stored string
+	if err := pool.QueryRow(ctx, `SELECT checksum FROM accordrail_schema_migrations WHERE version = $1`, "0001_first.up.sql").Scan(&stored); err != nil {
+		t.Fatalf("query stored checksum: %v", err)
+	}
+	if want := checksumBytes(fsysV1["0001_first.up.sql"].Data); stored != want {
+		t.Fatalf("stored checksum = %q, want %q", stored, want)
+	}
+
+	fsysDrifted := fstest.MapFS{
+		"0001_first.up.sql":    {Data: []byte("CREATE TABLE probe_v1 (id bigint PRIMARY KEY);\n")},
+		"0001_first.down.sql":  {Data: []byte("DROP TABLE IF EXISTS probe_v1;")},
+		"0002_second.up.sql":   {Data: []byte("CREATE TABLE probe_v2 (id integer PRIMARY KEY);\n")},
+		"0002_second.down.sql": {Data: []byte("DROP TABLE IF EXISTS probe_v2;")},
+	}
+	err := up(ctx, pool, fsysDrifted, nil)
+	if err == nil {
+		t.Fatal("expected up() error on drifted migration")
+	}
+	if !strings.Contains(err.Error(), "0001_first.up.sql") {
+		t.Fatalf("up() error = %q, want drifted version listed", err.Error())
+	}
+	if objectExists(ctx, t, pool, "probe_v2") {
+		t.Fatal("expected 0002_second.up.sql not to be applied after drift detection")
+	}
+
+	if _, err := verify(ctx, pool, fsysDrifted, false); err == nil {
+		t.Fatal("expected verify() error on drifted migration")
+	}
+}
+
+func TestStatusIsReadOnlyOnEmptyAndLegacySchema(t *testing.T) {
+	t.Parallel()
+	pool := openIsolatedMigrationPool(t)
+	ctx := context.Background()
+
+	fsys := fstest.MapFS{
+		"0001_legacy.up.sql":   {Data: []byte("CREATE TABLE probe_legacy (id integer PRIMARY KEY);\n")},
+		"0001_legacy.down.sql": {Data: []byte("DROP TABLE IF EXISTS probe_legacy;")},
+	}
+
+	// On an empty schema, status must not create accordrail_schema_migrations.
+	records, err := status(ctx, pool, fsys)
+	if err != nil {
+		t.Fatalf("status() on empty schema error = %v", err)
+	}
+	if len(records) != 1 || records[0].State != StatePending {
+		t.Fatalf("status() on empty schema = %#v, want single pending migration", records)
+	}
+	if objectExists(ctx, t, pool, "accordrail_schema_migrations") {
+		t.Fatal("status() must not create accordrail_schema_migrations")
+	}
+
+	// Simulate a legacy ledger without the checksum column.
+	if _, err := pool.Exec(ctx, `CREATE TABLE accordrail_schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		t.Fatalf("create legacy ledger: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO accordrail_schema_migrations (version) VALUES ('0001_legacy.up.sql')`); err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+
+	records, err = status(ctx, pool, fsys)
+	if err != nil {
+		t.Fatalf("status() on legacy schema error = %v", err)
+	}
+	if len(records) != 1 || records[0].State != StateUnrecordedChecksum {
+		t.Fatalf("status() on legacy schema = %#v, want unrecorded_checksum", records)
+	}
+
+	updated, err := backfillChecksums(ctx, pool, fsys)
+	if err != nil {
+		t.Fatalf("backfillChecksums() error = %v", err)
+	}
+	if updated != 1 {
+		t.Fatalf("backfillChecksums() updated = %d, want 1", updated)
+	}
+
+	records, err = verify(ctx, pool, fsys, true)
+	if err != nil {
+		t.Fatalf("verify() after backfill error = %v", err)
+	}
+	if len(records) != 1 || records[0].State != StateApplied {
+		t.Fatalf("status after backfill = %#v, want applied", records)
 	}
 }

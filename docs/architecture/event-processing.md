@@ -150,3 +150,52 @@ adapter does not replace handler payloads or change worker dispatch, Ack/Fail,
 retry, leasing, or dead-letter behavior. Envelope-aware handler dispatch can
 be added separately only when the handler contract is intentionally changed.
 
+## Transactional consumer inbox
+
+The repository also provides a PostgreSQL-backed consumer inbox primitive
+(`migrations/0006_consumer_inbox.up.sql` and `internal/workflow/inbox`) for
+idempotent at-least-once event handling.
+
+### Keying and concurrency semantics
+
+- Deduplication markers are keyed by `(consumer_id, event_id)` as the table
+  primary key, allowing independent consumers to process the same event
+  independently while preventing any single consumer from committing the same
+  event twice.
+- `Store.Record` and `Store.RecordEnvelope` require a caller-owned `pgx.Tx` and
+  execute `INSERT ... ON CONFLICT (consumer_id, event_id) DO NOTHING`. Under
+  PostgreSQL `READ COMMITTED`, concurrent transactions attempting to record the
+  same `(consumer_id, event_id)` serialize on the unique index: at most one
+  committed transaction receives `StatusAccepted`, while concurrent duplicates
+  wait for the first transaction's outcome and receive `StatusDuplicate` if it
+  commits (or may retry/acquire if it rolls back).
+- Duplicate responses return the originally recorded metadata (`ConsumerID`,
+  `EventID`, `EventType`, `OrganizationID`, `ProcessedAt`, `ExpiresAt`) without
+  persisting or returning event payload data.
+
+### Transaction boundaries and external side-effect limitations
+
+- **Local database mutations:** Callers must pass the same `pgx.Tx` used for
+  their local PostgreSQL state changes to `Store.Record` / `Store.RecordEnvelope`.
+  If the local mutation fails and the transaction rolls back, the inbox marker
+  also rolls back so a subsequent retry can process the event.
+- **External / remote side effects:** The consumer inbox does **not** make
+  remote HTTP calls, webhooks, S3 writes, or third-party provider side effects
+  atomic or exactly-once. A process crash or timeout between calling an external
+  system and committing the PostgreSQL transaction can still leave the external
+  effect applied without an inbox marker. Remote handoffs must still use
+  provider idempotency keys and explicit reconciliation.
+
+### Identifier validation and retention
+
+- `consumer_id`, `event_id`, and optional `event_type` must be non-empty, at
+  most 255 bytes, and free of whitespace or control characters. Optional
+  `organization_id` must be a valid UUID.
+- Every inbox marker records `processed_at` (UTC) and `expires_at` (defaulting
+  to 30 days via `DefaultRetention`, minimum 1 second).
+- `Store.PruneExpired` deletes expired rows in bounded batches (`expires_at <= now()`).
+  Retention must exceed the maximum expected redelivery window of the event
+  source: once an expired marker is pruned, a later redelivery of the same
+  `event_id` will be treated as `StatusAccepted`.
+
+

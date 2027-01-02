@@ -5,11 +5,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Raizeo/AccordRail/internal/platform/money"
 	"github.com/Raizeo/AccordRail/internal/reconciliation"
 )
 
+func testAmount(minor int64, code string) money.Money {
+	currency, err := money.ParseCurrency(code)
+	if err != nil {
+		panic(err)
+	}
+	value, err := money.New(minor, currency)
+	if err != nil {
+		panic(err)
+	}
+	return value
+}
+
 func baseInput() reconciliation.ReconciliationInput {
-	usd := func(m int64) reconciliation.Money { return reconciliation.Money{MinorUnits: m, Currency: "USD"} }
+	usd := func(m int64) money.Money { return testAmount(m, "USD") }
 	return reconciliation.ReconciliationInput{
 		TransactionID:      "txn-1",
 		AgreementVersionID: "agr-1-v2",
@@ -101,8 +114,8 @@ func TestFingerprintChangesOnAnySemanticDifference(t *testing.T) {
 		{"different operation", func(s *Submission) { s.Operation = "reconciliation.run.rerun" }},
 		{"different rule_set_version", func(s *Submission) { s.Input.RuleSetVersion = "v2" }},
 		{"different quantity", func(s *Submission) { s.Input.DeliveredQuantity = 9_999 }},
-		{"different minor unit price", func(s *Submission) { s.Input.InvoicedUnitPrice.MinorUnits = 251 }},
-		{"different currency", func(s *Submission) { s.Input.InvoicedSubtotal.Currency = "EUR" }},
+		{"different minor unit price", func(s *Submission) { s.Input.InvoicedUnitPrice = testAmount(251, "USD") }},
+		{"different currency", func(s *Submission) { s.Input.InvoicedSubtotal = testAmount(s.Input.InvoicedSubtotal.Amount(), "EUR") }},
 		{"different timestamp", func(s *Submission) { s.Input.EvaluatedAt = s.Input.EvaluatedAt.Add(time.Second) }},
 		{"different invoice id", func(s *Submission) { s.Input.InvoiceID = "inv-2" }},
 	}

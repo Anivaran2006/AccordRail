@@ -2,12 +2,12 @@ package postgres
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,164 +74,280 @@ func openIsolatedEvidencePool(t *testing.T) *pgxpool.Pool {
 	return scopedPool
 }
 
-func testSHA256(seed string) string {
-	sum := sha256.Sum256([]byte(seed))
-	return hex.EncodeToString(sum[:])
+func makeRegisterInput(id, orgID string) RegisterInput {
+	return RegisterInput{
+		ID:             id,
+		OrganizationID: orgID,
+		TransactionID:  "tx-1",
+		Object: evidence.ObjectRef{
+			Bucket:      "accordrail-evidence",
+			Key:         orgID + "/" + id + ".pdf",
+			ContentType: "application/pdf",
+			SizeBytes:   512,
+			SHA256:      strings.Repeat("b", 64),
+		},
+		Filename:    "delivery.pdf",
+		CreatedBy:   "user-1",
+		MaxAttempts: 3,
+	}
 }
 
-func TestCreateRetrieveAndCrossTenantIsolation(t *testing.T) {
+func TestQuarantineLifecycleIdempotencyAndGuards(t *testing.T) {
 	pool := openIsolatedEvidencePool(t)
 	store := NewStore(pool)
 	ctx := context.Background()
 
-	key, err := evidence.GenerateObjectKey("org-alpha", "tx-100", "ev-1")
-	if err != nil {
-		t.Fatalf("GenerateObjectKey() error = %v", err)
-	}
-	obID := "ob-1"
-	meta, err := evidence.NewMetadata(
-		"ev-1",
-		"org-alpha",
-		"tx-100",
-		&obID,
-		key,
-		testSHA256("payload-1"),
-		4096,
-		"application/pdf",
-		"user-1",
-		"api_upload",
-		evidence.StatusPending,
-	)
-	if err != nil {
-		t.Fatalf("NewMetadata() error = %v", err)
-	}
-
-	// 1. Rolled-back transaction leaves no record.
+	// 1. Register defaults to quarantined.
 	tx, err := pool.Begin(ctx)
 	if err != nil {
-		t.Fatalf("Begin() error = %v", err)
+		t.Fatalf("Begin: %v", err)
 	}
-	if _, err := store.Create(ctx, tx, meta); err != nil {
-		t.Fatalf("Create() error = %v", err)
-	}
-	if err := tx.Rollback(ctx); err != nil {
-		t.Fatalf("Rollback() error = %v", err)
-	}
-	if _, err := store.GetByID(ctx, "org-alpha", "ev-1"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("GetByID() after rollback = %v, want ErrNotFound", err)
-	}
-
-	// 2. Committed transaction persists metadata.
-	tx, err = pool.Begin(ctx)
+	art, err := store.RegisterQuarantined(ctx, tx, makeRegisterInput("ev-clean", "org-a"))
 	if err != nil {
-		t.Fatalf("Begin() error = %v", err)
-	}
-	created, err := store.Create(ctx, tx, meta)
-	if err != nil {
-		t.Fatalf("Create() error = %v", err)
+		_ = tx.Rollback(ctx)
+		t.Fatalf("RegisterQuarantined: %v", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("Commit() error = %v", err)
+		t.Fatalf("Commit: %v", err)
 	}
-	if created.CreatedAt.IsZero() || created.UpdatedAt.IsZero() {
-		t.Fatal("expected CreatedAt and UpdatedAt to be populated")
-	}
-
-	got, err := store.GetByID(ctx, "org-alpha", "ev-1")
-	if err != nil {
-		t.Fatalf("GetByID() error = %v", err)
-	}
-	if got.ObjectKey != key || got.SizeBytes != 4096 || got.Status != evidence.StatusPending {
-		t.Fatalf("GetByID() = %+v, want %+v", got, meta)
-	}
-	if got.ObligationID == nil || *got.ObligationID != "ob-1" {
-		t.Fatalf("GetByID() ObligationID = %v, want ob-1", got.ObligationID)
+	if art.LifecycleState != evidence.StateQuarantined || art.InitialJobID == "" {
+		t.Fatalf("expected quarantined artifact with initial job, got %+v", art)
 	}
 
-	// 3. Cross-tenant retrieval must not return another organization's record.
-	if _, err := store.GetByID(ctx, "org-beta", "ev-1"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("GetByID(other org) = %v, want ErrNotFound", err)
+	// Cross-org access denied with ErrNotFound.
+	if _, err := store.GetByID(ctx, "org-b", "ev-clean"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-org GetByID err = %v, want ErrNotFound", err)
 	}
-	betaList, err := store.ListByTransaction(ctx, "org-beta", "tx-100", ListFilter{})
-	if err != nil {
-		t.Fatalf("ListByTransaction(other org) error = %v", err)
-	}
-	if len(betaList) != 0 {
-		t.Fatalf("ListByTransaction(other org) len = %d, want 0", len(betaList))
+	if _, err := store.AuthorizeDownload(ctx, "org-b", "ev-clean"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-org AuthorizeDownload err = %v, want ErrNotFound", err)
 	}
 
-	// 4. Duplicate ID is rejected.
-	tx, err = pool.Begin(ctx)
+	// Download guard blocks quarantined artifact.
+	if _, err := store.AuthorizeDownload(ctx, "org-a", "ev-clean"); !errors.Is(err, evidence.ErrEvidenceQuarantined) {
+		t.Fatalf("quarantined AuthorizeDownload err = %v, want ErrEvidenceQuarantined", err)
+	}
+
+	// 2. Claim scan job and record clean outcome.
+	jobs, err := store.ClaimScanBatch(ctx, "worker-1", 30*time.Second, 5)
 	if err != nil {
-		t.Fatalf("Begin() error = %v", err)
+		t.Fatalf("ClaimScanBatch: %v", err)
 	}
-	if _, err := store.Create(ctx, tx, meta); !errors.Is(err, ErrDuplicateEvidence) {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("Create(duplicate) error = %v, want ErrDuplicateEvidence", err)
+	if len(jobs) != 1 || jobs[0].EvidenceID != "ev-clean" || jobs[0].Attempts != 1 {
+		t.Fatalf("unexpected claimed jobs: %+v", jobs)
 	}
-	_ = tx.Rollback(ctx)
+
+	scannedAt := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	cleanReq := evidence.RecordScanRequest{
+		Job: jobs[0],
+		Metadata: evidence.ScanMetadata{
+			ScanID:            jobs[0].ID,
+			IdempotencyKey:    "job:" + jobs[0].ID + ":attempt:1",
+			ScannerName:       "test-av",
+			ScannerVersion:    "1.0",
+			ScannedAt:         scannedAt,
+			Outcome:           evidence.OutcomeClean,
+			Attempt:           1,
+			DiagnosticCode:    evidence.DiagnosticClean,
+			DiagnosticMessage: "no threats detected",
+		},
+		NextJobStatus: evidence.ScanJobCompleted,
+		Policy:        evidence.DefaultPolicy(),
+	}
+
+	res, err := store.RecordScanOutcome(ctx, cleanReq)
+	if err != nil {
+		t.Fatalf("RecordScanOutcome clean: %v", err)
+	}
+	if !res.Applied || res.State != evidence.StateAvailable || res.JobStatus != evidence.ScanJobCompleted {
+		t.Fatalf("unexpected clean result: %+v", res)
+	}
+
+	// Download now allowed for owning org.
+	if _, err := store.AuthorizeDownload(ctx, "org-a", "ev-clean"); err != nil {
+		t.Fatalf("AuthorizeDownload clean err = %v, want nil", err)
+	}
+
+	// Exact duplicate callback is idempotent no-op.
+	dupRes, err := store.RecordScanOutcome(ctx, cleanReq)
+	if err != nil {
+		t.Fatalf("duplicate RecordScanOutcome err: %v", err)
+	}
+	if dupRes.Applied || dupRes.State != evidence.StateAvailable {
+		t.Fatalf("expected idempotent no-op, got %+v", dupRes)
+	}
+
+	// Conflicting callback with same idempotency key fails.
+	conflictReq := cleanReq
+	conflictReq.Metadata.Outcome = evidence.OutcomeInfected
+	if _, err := store.RecordScanOutcome(ctx, conflictReq); !errors.Is(err, evidence.ErrScanCallbackConflict) {
+		t.Fatalf("conflict callback err = %v, want ErrScanCallbackConflict", err)
+	}
+
+	// Immutability trigger blocks UPDATE/DELETE on evidence_scan_results.
+	if _, err := pool.Exec(ctx, `UPDATE evidence_scan_results SET outcome = 'infected'`); err == nil {
+		t.Fatal("expected immutability trigger to reject UPDATE on evidence_scan_results")
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM evidence_scan_results`); err == nil {
+		t.Fatal("expected immutability trigger to reject DELETE on evidence_scan_results")
+	}
+
+	// DB check constraint prevents available without clean outcome.
+	if _, err := pool.Exec(ctx, `UPDATE evidence_artifacts SET last_scan_outcome = 'infected' WHERE id = 'ev-clean'`); err == nil {
+		t.Fatal("expected check constraint to block available artifact with non-clean outcome")
+	}
+
+	history, err := store.ListScanHistory(ctx, "org-a", "ev-clean")
+	if err != nil {
+		t.Fatalf("ListScanHistory: %v", err)
+	}
+	if len(history) != 1 || history[0].Outcome != evidence.OutcomeClean {
+		t.Fatalf("unexpected scan history: %+v", history)
+	}
 }
 
-func TestListByTransactionConstraintsAndMigrationRollback(t *testing.T) {
+func TestInfectedRejectionAndMigrationRoundTrip(t *testing.T) {
 	pool := openIsolatedEvidencePool(t)
 	store := NewStore(pool)
 	ctx := context.Background()
 
-	// Create one record without obligation and one with obligation.
-	key1, _ := evidence.GenerateObjectKey("org-1", "tx-1", "ev-a")
-	key2, _ := evidence.GenerateObjectKey("org-1", "tx-1", "ev-b")
-	ob := "ob-delivery"
-
-	m1, _ := evidence.NewMetadata("ev-a", "org-1", "tx-1", nil, key1, testSHA256("a"), 0, "application/pdf", "u-1", "api", evidence.StatusPending)
-	m2, _ := evidence.NewMetadata("ev-b", "org-1", "tx-1", &ob, key2, testSHA256("b"), 512, "image/png", "u-2", "webhook", evidence.StatusVerified)
-
 	tx, err := pool.Begin(ctx)
 	if err != nil {
-		t.Fatalf("Begin() error = %v", err)
+		t.Fatalf("Begin: %v", err)
 	}
-	if _, err := store.Create(ctx, tx, m1); err != nil {
+	if _, err := store.RegisterQuarantined(ctx, tx, makeRegisterInput("ev-bad", "org-a")); err != nil {
 		_ = tx.Rollback(ctx)
-		t.Fatalf("Create(m1) error = %v", err)
-	}
-	if _, err := store.Create(ctx, tx, m2); err != nil {
-		_ = tx.Rollback(ctx)
-		t.Fatalf("Create(m2) error = %v", err)
+		t.Fatalf("RegisterQuarantined: %v", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		t.Fatalf("Commit() error = %v", err)
+		t.Fatalf("Commit: %v", err)
 	}
 
-	verified := evidence.StatusVerified
-	filtered, err := store.ListByTransaction(ctx, "org-1", "tx-1", ListFilter{
-		ObligationID: ob,
-		Status:       &verified,
+	jobs, err := store.ClaimScanBatch(ctx, "worker-1", 30*time.Second, 5)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("ClaimScanBatch: jobs=%d err=%v", len(jobs), err)
+	}
+
+	res, err := store.RecordScanOutcome(ctx, evidence.RecordScanRequest{
+		Job: jobs[0],
+		Metadata: evidence.ScanMetadata{
+			ScanID:            jobs[0].ID,
+			IdempotencyKey:    "job:" + jobs[0].ID + ":attempt:1",
+			ScannerName:       "test-av",
+			ScannerVersion:    "1.0",
+			ScannedAt:         time.Now().UTC(),
+			Outcome:           evidence.OutcomeInfected,
+			Attempt:           1,
+			DiagnosticCode:    evidence.DiagnosticMalwareDetected,
+			DiagnosticMessage: "signature matched",
+		},
+		NextJobStatus: evidence.ScanJobCompleted,
+		Policy:        evidence.DefaultPolicy(),
 	})
 	if err != nil {
-		t.Fatalf("ListByTransaction() error = %v", err)
+		t.Fatalf("RecordScanOutcome infected: %v", err)
 	}
-	if len(filtered) != 1 || filtered[0].ID != "ev-b" {
-		t.Fatalf("ListByTransaction() = %+v, want [ev-b]", filtered)
+	if res.State != evidence.StateRejected {
+		t.Fatalf("state = %q, want rejected", res.State)
 	}
-
-	// Database constraints reject negative size and invalid status even on raw SQL.
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO evidence_metadata (
-			id, organization_id, transaction_id, object_key, checksum_sha256,
-			size_bytes, media_type, submitter_id, source, verification_status
-		) VALUES ('ev-bad-size', 'org-1', 'tx-1', 'orgs/org-1/transactions/tx-1/evidence/ev-bad-size', $1, -5, 'application/pdf', 'u-1', 'api', 'pending')
-	`, testSHA256("bad")); err == nil {
-		t.Fatal("expected negative size_bytes constraint violation, got nil")
+	if _, err := store.AuthorizeDownload(ctx, "org-a", "ev-bad"); !errors.Is(err, evidence.ErrEvidenceRejected) {
+		t.Fatalf("rejected AuthorizeDownload err = %v, want ErrEvidenceRejected", err)
 	}
 
-	// Migration down rolls back evidence_metadata cleanly.
+	// Verify paired Down/Up migration round-trip.
 	if err := migrations.Down(ctx, pool); err != nil {
-		t.Fatalf("migrations.Down() error = %v", err)
+		t.Fatalf("migrations.Down: %v", err)
 	}
-	var exists bool
-	if err := pool.QueryRow(ctx, `SELECT to_regclass('evidence_metadata') IS NOT NULL`).Scan(&exists); err != nil {
-		t.Fatalf("to_regclass query error = %v", err)
+	if err := migrations.Up(ctx, pool); err != nil {
+		t.Fatalf("migrations.Up after Down: %v", err)
 	}
-	if exists {
-		t.Fatal("evidence_metadata table still exists after migrations.Down()")
+}
+
+func TestConcurrentDuplicateCallbacksAndRedactedDiagnostics(t *testing.T) {
+	pool := openIsolatedEvidencePool(t)
+	store := NewStore(pool)
+	ctx := context.Background()
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if _, err := store.RegisterQuarantined(ctx, tx, makeRegisterInput("ev-race", "org-a")); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("RegisterQuarantined: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	jobs, err := store.ClaimScanBatch(ctx, "worker-1", 30*time.Second, 5)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("ClaimScanBatch: jobs=%d err=%v", len(jobs), err)
+	}
+
+	scannedAt := time.Date(2027, 1, 2, 12, 30, 0, 0, time.UTC)
+	req := evidence.RecordScanRequest{
+		Job: jobs[0],
+		Metadata: evidence.ScanMetadata{
+			ScanID:            jobs[0].ID,
+			IdempotencyKey:    "job:" + jobs[0].ID + ":attempt:1",
+			ScannerName:       "test-av",
+			ScannerVersion:    "1.0",
+			ScannedAt:         scannedAt,
+			Outcome:           evidence.OutcomeClean,
+			Attempt:           1,
+			DiagnosticCode:    evidence.DiagnosticClean,
+			DiagnosticMessage: "ok s3_secret_access_key=never_store\x00token=tok999",
+		},
+		NextJobStatus: evidence.ScanJobCompleted,
+		Policy:        evidence.DefaultPolicy(),
+	}
+
+	const contenders = 8
+	var wg sync.WaitGroup
+	var appliedCount atomic.Int32
+	errs := make(chan error, contenders)
+	start := make(chan struct{})
+
+	for range contenders {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			res, err := store.RecordScanOutcome(ctx, req)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if res.State != evidence.StateAvailable {
+				errs <- fmt.Errorf("got state %q, want available", res.State)
+				return
+			}
+			if res.Applied {
+				appliedCount.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Fatalf("concurrent RecordScanOutcome failed: %v", err)
+	}
+	if appliedCount.Load() != 1 {
+		t.Fatalf("appliedCount = %d, want 1", appliedCount.Load())
+	}
+
+	history, err := store.ListScanHistory(ctx, "org-a", "ev-race")
+	if err != nil {
+		t.Fatalf("ListScanHistory: %v", err)
+	}
+	if len(history) != 1 {
+		t.Fatalf("len(history) = %d, want 1", len(history))
+	}
+	for _, secret := range []string{"never_store", "tok999", "\x00"} {
+		if strings.Contains(history[0].DiagnosticMessage, secret) {
+			t.Fatalf("secret/control %q persisted in evidence_scan_results: %q", secret, history[0].DiagnosticMessage)
+		}
 	}
 }

@@ -30,26 +30,30 @@ type Money struct {
 	MinorUnits int64  `json:"minor_units"`
 	Currency   string `json:"currency"` // three upper-case letters (ISO 4217)
 }
+
 // ReconciliationInput holds everything one run depends on. Quantities are whole
 // numbers of Unit. All fields are values, so a copy is an independent snapshot.
-type ReconciliationInput struct {
+type ReconciliationInput inputFields[money.Money]
+
+// Keep the field order identical for domain values and recorded v1 inputs.
+type inputFields[M any] struct {
 	TransactionID      string    `json:"transaction_id"`
 	AgreementVersionID string    `json:"agreement_version_id"`
 	InvoiceID          string    `json:"invoice_id,omitempty"` // optional
 	RuleSetVersion     string    `json:"rule_set_version"`
 	EvaluatedAt        time.Time `json:"evaluated_at"` // must be UTC
 
-	Unit               string      `json:"unit"`
-	ContractedQuantity int64       `json:"contracted_quantity"`
-	ContractUnitPrice  money.Money `json:"contract_unit_price"`
-	DeliveredQuantity  int64       `json:"delivered_quantity"`
-	AcceptedQuantity   int64       `json:"accepted_quantity"`
+	Unit               string `json:"unit"`
+	ContractedQuantity int64  `json:"contracted_quantity"`
+	ContractUnitPrice  M      `json:"contract_unit_price"`
+	DeliveredQuantity  int64  `json:"delivered_quantity"`
+	AcceptedQuantity   int64  `json:"accepted_quantity"`
 
-	InvoicedQuantity  int64       `json:"invoiced_quantity"`
-	InvoicedUnitPrice money.Money `json:"invoiced_unit_price"`
-	InvoicedSubtotal  money.Money `json:"invoiced_subtotal"`
-	InvoicedTax       money.Money `json:"invoiced_tax"`
-	InvoicedTotal     money.Money `json:"invoiced_total"`
+	InvoicedQuantity  int64 `json:"invoiced_quantity"`
+	InvoicedUnitPrice M     `json:"invoiced_unit_price"`
+	InvoicedSubtotal  M     `json:"invoiced_subtotal"`
+	InvoicedTax       M     `json:"invoiced_tax"`
+	InvoicedTotal     M     `json:"invoiced_total"`
 }
 
 // Status is the outcome of a run. No status means "approved".
@@ -169,16 +173,16 @@ type MultiLineRun struct {
 
 // Errors returned by Reconcile and ReconcileMultiLine. Match them with errors.Is.
 var (
-ErrInvalidInput         = errors.New("reconciliation: invalid input")
-ErrNegativeValue        = errors.New("reconciliation: negative quantity or amount")
-ErrInvalidCurrency      = money.ErrInvalidCurrency
-ErrCurrencyMismatch     = money.ErrCurrencyMismatch
-ErrOverflow             = money.ErrOverflow
-ErrUnknownRuleSet       = errors.New("reconciliation: unknown rule set version")
-ErrDuplicateDocument    = errors.New("reconciliation: duplicate document ID")
-ErrDuplicateLine        = errors.New("reconciliation: duplicate line ID")
-ErrInvalidRuleSetVersion = errors.New("reconciliation: invalid rule set version")
-ErrDuplicateRuleSet     = errors.New("reconciliation: rule set version registered twice")
+	ErrInvalidInput          = errors.New("reconciliation: invalid input")
+	ErrNegativeValue         = errors.New("reconciliation: negative quantity or amount")
+	ErrInvalidCurrency       = money.ErrInvalidCurrency
+	ErrCurrencyMismatch      = money.ErrCurrencyMismatch
+	ErrOverflow              = money.ErrOverflow
+	ErrUnknownRuleSet        = errors.New("reconciliation: unknown rule set version")
+	ErrDuplicateDocument     = errors.New("reconciliation: duplicate document ID")
+	ErrDuplicateLine         = errors.New("reconciliation: duplicate line ID")
+	ErrInvalidRuleSetVersion = errors.New("reconciliation: invalid rule set version")
+	ErrDuplicateRuleSet      = errors.New("reconciliation: rule set version registered twice")
 )
 
 // UnknownRuleSetError reports the version that is not registered. It matches

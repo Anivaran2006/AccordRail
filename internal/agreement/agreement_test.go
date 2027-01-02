@@ -55,23 +55,195 @@ func TestAgreementTransitionMatrix(t *testing.T) {
 		for _, to := range statuses {
 			t.Run(string(from)+"_to_"+string(to), func(t *testing.T) {
 				agreement := agreementAtStatus(t, from)
+				beforeVersions := agreement.Versions()
+				wantAllowed := validPairs[[2]AgreementStatus{from, to}]
+
+				if got := agreement.CanTransitionTo(to); got != wantAllowed {
+					t.Fatalf("CanTransitionTo(%q) = %v, want %v", to, got, wantAllowed)
+				}
+
 				err := agreement.TransitionTo(to)
-				if validPairs[[2]AgreementStatus{from, to}] {
+				if wantAllowed {
 					if err != nil {
 						t.Fatalf("TransitionTo(%q) error = %v, want nil", to, err)
 					}
 					if agreement.Status() != to {
 						t.Fatalf("Status() = %q, want %q", agreement.Status(), to)
 					}
+					assertVersionsUnchanged(t, beforeVersions, agreement.Versions())
 					return
 				}
 				if !errors.Is(err, ErrInvalidTransition) {
 					t.Fatalf("TransitionTo(%q) error = %v, want ErrInvalidTransition", to, err)
 				}
+				if from.IsTerminal() && !errors.Is(err, ErrTerminalStatus) {
+					t.Fatalf("TransitionTo(%q) from terminal %q error = %v, want ErrTerminalStatus", to, from, err)
+				}
+				if !from.IsTerminal() && from == to && !errors.Is(err, ErrSameStatus) {
+					t.Fatalf("TransitionTo(%q) repeated status error = %v, want ErrSameStatus", to, err)
+				}
 				if agreement.Status() != from {
 					t.Fatalf("invalid transition changed status to %q, want %q", agreement.Status(), from)
 				}
+				assertVersionsUnchanged(t, beforeVersions, agreement.Versions())
 			})
+		}
+	}
+}
+
+func TestAgreementTransitionGuardsAndHelpers(t *testing.T) {
+	// Status helpers.
+	for _, s := range []AgreementStatus{StatusDraft, StatusProposed, StatusActive, StatusExpired, StatusTerminated} {
+		if !s.IsValid() {
+			t.Fatalf("expected %q.IsValid() = true", s)
+		}
+		wantTerminal := s == StatusExpired || s == StatusTerminated
+		if s.IsTerminal() != wantTerminal {
+			t.Fatalf("%q.IsTerminal() = %v, want %v", s, s.IsTerminal(), wantTerminal)
+		}
+	}
+	for _, bad := range []AgreementStatus{"", "cancelled", "DRAFT", "unknown"} {
+		if bad.IsValid() {
+			t.Fatalf("expected %q.IsValid() = false", bad)
+		}
+		if bad.IsTerminal() {
+			t.Fatalf("expected %q.IsTerminal() = false", bad)
+		}
+	}
+
+	// AllowedTransitions returns exact reachable targets and copies defensively.
+	wantAllowed := map[AgreementStatus][]AgreementStatus{
+		StatusDraft:      {StatusProposed},
+		StatusProposed:   {StatusActive},
+		StatusActive:     {StatusExpired, StatusTerminated},
+		StatusExpired:    nil,
+		StatusTerminated: nil,
+	}
+	for from, want := range wantAllowed {
+		a := agreementAtStatus(t, from)
+		got := a.AllowedTransitions()
+		if len(got) != len(want) {
+			t.Fatalf("%s AllowedTransitions() = %v, want %v", from, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s AllowedTransitions()[%d] = %q, want %q", from, i, got[i], want[i])
+			}
+		}
+		if len(got) > 0 {
+			got[0] = StatusTerminated
+			if again := a.AllowedTransitions(); again[0] != want[0] {
+				t.Fatalf("mutating AllowedTransitions() slice affected subsequent calls: %v", again)
+			}
+		}
+	}
+
+	// Invalid/unknown target status fails with both ErrInvalidTransition and ErrInvalidStatus.
+	a := agreementAtStatus(t, StatusDraft)
+	beforeVersions := a.Versions()
+	for _, bad := range []AgreementStatus{"", "cancelled", "DRAFT"} {
+		if a.CanTransitionTo(bad) {
+			t.Fatalf("CanTransitionTo(%q) = true, want false", bad)
+		}
+		err := a.TransitionTo(bad)
+		if !errors.Is(err, ErrInvalidTransition) || !errors.Is(err, ErrInvalidStatus) {
+			t.Fatalf("TransitionTo(%q) error = %v, want ErrInvalidTransition + ErrInvalidStatus", bad, err)
+		}
+		if a.Status() != StatusDraft {
+			t.Fatalf("invalid target changed status to %q, want draft", a.Status())
+		}
+		assertVersionsUnchanged(t, beforeVersions, a.Versions())
+	}
+
+	// Nil receiver fails closed without panic.
+	var nilAgreement *Agreement
+	if nilAgreement.CanTransitionTo(StatusProposed) {
+		t.Fatal("nil Agreement CanTransitionTo() = true, want false")
+	}
+	if nilAgreement.AllowedTransitions() != nil {
+		t.Fatal("nil Agreement AllowedTransitions() != nil")
+	}
+	if err := nilAgreement.TransitionTo(StatusProposed); !errors.Is(err, ErrInvalidAgreement) {
+		t.Fatalf("nil Agreement TransitionTo() error = %v, want ErrInvalidAgreement", err)
+	}
+
+	// Corrupt/invalid aggregate receiver fails with ErrInvalidAgreement and stays unchanged.
+	corrupt := &Agreement{id: "a-corrupt", buyerOrganizationID: "b", supplierOrganizationID: "s", status: StatusDraft}
+	if corrupt.CanTransitionTo(StatusProposed) {
+		t.Fatal("corrupt Agreement CanTransitionTo() = true, want false")
+	}
+	if corrupt.AllowedTransitions() != nil {
+		t.Fatal("corrupt Agreement AllowedTransitions() != nil")
+	}
+	if err := corrupt.TransitionTo(StatusProposed); !errors.Is(err, ErrInvalidAgreement) {
+		t.Fatalf("corrupt Agreement TransitionTo() error = %v, want ErrInvalidAgreement", err)
+	}
+	if corrupt.status != StatusDraft {
+		t.Fatalf("corrupt Agreement status mutated to %q, want draft", corrupt.status)
+	}
+
+	// Rehydrate rejects non-monotonic effectiveAt across versions.
+	v1 := VersionInput{EffectiveAt: testInstant(), Terms: validTerms(t)}
+	v2Backdated := VersionInput{EffectiveAt: testInstant().Add(-time.Second), Terms: validTerms(t)}
+	if _, err := Rehydrate("ag-1", "buyer-1", "supplier-1", StatusActive, []VersionInput{v1, v2Backdated}); !errors.Is(err, ErrInvalidVersion) {
+		t.Fatalf("Rehydrate() with non-monotonic effectiveAt error = %v, want ErrInvalidVersion", err)
+	}
+	v2Valid := VersionInput{EffectiveAt: testInstant(), Terms: validTerms(t)}
+	if _, err := Rehydrate("ag-1", "buyer-1", "supplier-1", StatusActive, []VersionInput{v1, v2Valid}); err != nil {
+		t.Fatalf("Rehydrate() with equal effectiveAt error = %v, want nil", err)
+	}
+
+	// Aggregate with out-of-order versions fails valid() precondition on TransitionTo.
+	outOfOrder := &Agreement{
+		id:                     "ag-order",
+		buyerOrganizationID:    "buyer-1",
+		supplierOrganizationID: "supplier-1",
+		status:                 StatusDraft,
+		versions:               []AgreementVersion{mustNewVersion(t, 1, v1), mustNewVersion(t, 2, v2Backdated)},
+	}
+	if err := outOfOrder.TransitionTo(StatusProposed); !errors.Is(err, ErrInvalidAgreement) {
+		t.Fatalf("out-of-order TransitionTo() error = %v, want ErrInvalidAgreement", err)
+	}
+	if outOfOrder.status != StatusDraft {
+		t.Fatalf("out-of-order TransitionTo() mutated status to %q, want draft", outOfOrder.status)
+	}
+}
+
+func mustNewVersion(t *testing.T, number int64, input VersionInput) AgreementVersion {
+	t.Helper()
+	v, err := newAgreementVersion(number, input)
+	if err != nil {
+		t.Fatalf("newAgreementVersion(%d) error = %v", number, err)
+	}
+	return v
+}
+
+func assertVersionsUnchanged(t *testing.T, before, after []AgreementVersion) {
+	t.Helper()
+	if len(before) != len(after) {
+		t.Fatalf("version count changed: before=%d after=%d", len(before), len(after))
+	}
+	for i := range before {
+		bv, av := before[i], after[i]
+		if bv.VersionNumber() != av.VersionNumber() ||
+			!bv.EffectiveAt().Equal(av.EffectiveAt()) ||
+			!bv.ExpiresAt().Equal(av.ExpiresAt()) {
+			t.Fatalf("version %d metadata changed: before=%+v after=%+v", i+1, bv, av)
+		}
+		bt, at := bv.Terms(), av.Terms()
+		if bt.Currency() != at.Currency() ||
+			bt.AcceptanceCriteria() != at.AcceptanceCriteria() ||
+			bt.PaymentTermDays() != at.PaymentTermDays() {
+			t.Fatalf("version %d terms changed: before=%+v after=%+v", i+1, bt, at)
+		}
+		bi, ai := bt.LineItems(), at.LineItems()
+		if len(bi) != len(ai) {
+			t.Fatalf("version %d line item count changed: before=%d after=%d", i+1, len(bi), len(ai))
+		}
+		for j := range bi {
+			if bi[j] != ai[j] {
+				t.Fatalf("version %d line item %d changed: before=%+v after=%+v", i+1, j, bi[j], ai[j])
+			}
 		}
 	}
 }

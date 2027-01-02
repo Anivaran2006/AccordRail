@@ -207,6 +207,7 @@ The initial agreement domain implementation enforces these invariants:
 - Effective, expiration, and delivery-deadline timestamps are normalized to UTC.
 - Each line item carries a trimmed, non-empty stable `lineID` (unique within a `Terms` snapshot) and `unit` of measure so amendments and downstream reconciliation can trace lines reliably.
 - Amendments are rejected once an agreement is `EXPIRED` or `TERMINATED`, and an amendment's `effectiveAt` must not precede the previous version's `effectiveAt`.
+- Each created version carries a versioned canonical SHA-256 content digest (`accordrail-agreement-version-v1`) covering its snapshot fields (including `lineID` and `unit`) for tamper detection. This digest verifies integrity only and is not a digital signature or proof of non-repudiation.
 
 ## 5. Commercial Transaction Domain
 
@@ -585,6 +586,8 @@ Discrepancies must be explicit records, not just warning messages.
 Each released rule set is a `RuleSet` registered under a fixed version, `v` followed by a number. A run names one version and only that rule set is applied. An unregistered version is an error; there is no fallback to another or a newer version.
 
 `Replay` takes the `input` object of an encoded run and evaluates it under the version recorded there. The input and the run are encoded with `encoding/json` from structs, so field order is fixed, and the evaluation timestamp is stored in UTC. A replay request with an unknown field is rejected.
+
+The v1 replay format records each amount as integer `minor_units` and a `currency` code. Replay also accepts the shared money type’s decimal string `amount` with a currency. A single price cannot contain both forms. Re-encoding a v1 input always uses the original minor units so historical records remain reproducible.
 
 To introduce a new version:
 
