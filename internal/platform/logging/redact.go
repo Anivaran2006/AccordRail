@@ -163,13 +163,24 @@ func truncateUTF8(s string, maxLen int) string {
 		for end > 0 && !utf8.RuneStart(s[end]) {
 			end--
 		}
-		return s[:end]
+		return trimPartialMarker(s[:end])
 	}
 	end := maxLen - 3
 	for end > 0 && !utf8.RuneStart(s[end]) {
 		end--
 	}
-	return s[:end] + "..."
+	return trimPartialMarker(s[:end]) + "..."
+}
+
+// trimPartialMarker drops a redaction marker that the truncation boundary cut
+// in half, so a stored diagnostic never ends in something like "[REDA".
+func trimPartialMarker(s string) string {
+	for cut := len(Redacted) - 1; cut > 0; cut-- {
+		if cut <= len(s) && strings.HasSuffix(s, Redacted[:cut]) {
+			return s[:len(s)-cut]
+		}
+	}
+	return s
 }
 
 func normalizeKey(key string) string {
