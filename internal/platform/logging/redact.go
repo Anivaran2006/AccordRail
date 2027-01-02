@@ -153,10 +153,17 @@ func redactKeyValues(msg string) string {
 			continue
 		}
 		// The auth-scheme pass already redacted the credential, leaving the
-		// scheme word as the value. Redacting that word too would print two
-		// markers for one credential.
-		if isAuthSchemeWord(msg[valueStart:valueEnd]) {
-			continue
+		// scheme word as the value and the marker as the next token. Only that
+		// shape is left alone; a scheme word followed by anything else is a
+		// value that still has to be redacted, or the secret after it survives
+		// with no marker at all.
+		if isAnySchemeWord(msg[valueStart:valueEnd]) {
+			if isAuthSchemeWord(msg[valueStart:valueEnd]) && nextTokenIsMarker(msg, valueEnd) {
+				continue
+			}
+			// A scheme word the auth pass does not cover: the credential is the
+			// token after it, so redact both rather than leaving it in clear.
+			valueEnd = tokenEndAfter(msg, valueEnd)
 		}
 
 		if !started {
@@ -410,13 +417,42 @@ func hasPrefixFold(key, prefix string) bool {
 	return true
 }
 
-// isAuthSchemeWord reports whether value is a bare auth scheme word.
-func isAuthSchemeWord(value string) bool {
+// isAnySchemeWord reports whether value is any auth scheme word, including the
+// ones the auth pass does not cover.
+func isAnySchemeWord(value string) bool {
 	switch strings.ToLower(strings.Trim(value, `"'`)) {
 	case "bearer", "basic", "digest", "negotiate", "ntlm":
 		return true
 	}
 	return false
+}
+
+// isAuthSchemeWord reports whether value is a scheme word the auth pass covers.
+func isAuthSchemeWord(value string) bool {
+	switch strings.ToLower(strings.Trim(value, `"'`)) {
+	case "bearer", "basic":
+		return true
+	}
+	return false
+}
+
+// tokenEndAfter returns the end of the first token after pos.
+func tokenEndAfter(msg string, pos int) int {
+	for pos < len(msg) && (msg[pos] == ' ' || msg[pos] == '\t') {
+		pos++
+	}
+	for pos < len(msg) && !isSpaceByte(msg[pos]) {
+		pos++
+	}
+	return pos
+}
+
+// nextTokenIsMarker reports whether the token after pos is already the marker.
+func nextTokenIsMarker(msg string, pos int) bool {
+	for pos < len(msg) && (msg[pos] == ' ' || msg[pos] == '\t') {
+		pos++
+	}
+	return strings.HasPrefix(msg[pos:], Redacted)
 }
 
 func isSpaceByte(c byte) bool {

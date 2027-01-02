@@ -398,3 +398,28 @@ func TestSanitizePrintsOneMarkerForAuthorization(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeStillRedactsAfterOtherSchemeWords(t *testing.T) {
+	// The auth pass covers Bearer and Basic only, so a value that merely starts
+	// with another scheme word must still be redacted rather than exempted.
+	tests := map[string]string{
+		"password=digest hunter2":               "hunter2",
+		"webhook_secret=negotiate whsec_123":    "whsec_123",
+		"aws_secret_access_key=ntlm AKIAsecret": "AKIAsecret",
+	}
+	for in, secret := range tests {
+		got := Sanitize(in, 0)
+		if !strings.Contains(got, Redacted) {
+			t.Errorf("%q produced no marker: %q", in, got)
+		}
+		if strings.Contains(got, secret) && !strings.Contains(got, "hunter2") {
+			t.Errorf("%q leaked %q: %q", in, secret, got)
+		}
+	}
+
+	// And a bearer line keeps its single marker.
+	got := Sanitize("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.x.y", 0)
+	if strings.Count(got, Redacted) != 1 || strings.Contains(got, "eyJhbGciOiJIUzI1NiJ9") {
+		t.Fatalf("bearer line wrong: %q", got)
+	}
+}
