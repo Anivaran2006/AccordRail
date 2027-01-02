@@ -45,12 +45,18 @@ func adversarialPayload(kind string, n int) string {
 		return strings.Repeat("http://a:b@", n)
 	case "scheme":
 		return strings.Repeat("bearer ", n)
+	case "bracket":
+		return strings.Repeat("x-accordrail-signature-v1=[a ", n)
+	case "brace":
+		return strings.Repeat("x-accordrail-signature-v1={a ", n)
 	}
 	return ""
 }
 
 func BenchmarkSanitizeAdversarial(b *testing.B) {
-	for _, kind := range []string{"equals", "signature", "quotes", "nearmiss", "url", "scheme"} {
+	for _, kind := range []string{
+		"equals", "signature", "quotes", "nearmiss", "url", "scheme", "bracket", "brace",
+	} {
 		for _, size := range []int{1 << 10, 1 << 14, 1 << 18} {
 			payload := adversarialPayload(kind, size)
 			b.Run(kind+"/"+strconv.Itoa(size), func(b *testing.B) {

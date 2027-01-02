@@ -14,6 +14,10 @@ const Redacted = "[REDACTED]"
 // of prose with a colon in it costs nothing more than a short backwards scan.
 const maxKeyLen = 64
 
+// maxWholeValueScan bounds the search for the closing bracket of a signature
+// header value, so an unclosed bracket stays linear on a long line.
+const maxWholeValueScan = 256
+
 // The regexes here cover the shapes where the credential itself is the value:
 // credentials inside a URL, and a credential following an auth scheme. Key/value
 // secrets are found by scanning rather than by pattern, because a Go regular
@@ -107,7 +111,7 @@ func Sanitize(raw string, maxLen int) string {
 // agree on what counts as sensitive.
 func redactKeyValues(msg string) string {
 	var out strings.Builder
-	out.Grow(len(msg))
+	started := false
 	last := 0
 	for i := 0; i < len(msg); i++ {
 		sep := msg[i]
@@ -127,6 +131,11 @@ func redactKeyValues(msg string) string {
 		if keyStart > last && (msg[keyStart-1] == '"' || msg[keyStart-1] == '\'') {
 			keyStart--
 		}
+		// A name that follows a path separator is a URL path segment, not a
+		// key: "GET /api/token: 200" must keep its status code.
+		if keyStart > last && msg[keyStart-1] == '/' {
+			continue
+		}
 		name := strings.Trim(msg[keyStart:i], `"'`)
 		if name == "" || !isSensitiveKey(name) {
 			continue
@@ -144,6 +153,10 @@ func redactKeyValues(msg string) string {
 			continue
 		}
 
+		if !started {
+			out.Grow(len(msg))
+			started = true
+		}
 		out.WriteString(msg[last:keyStart])
 		out.WriteString(msg[keyStart : i+1])
 		out.WriteString(msg[i+1 : valueStart])
@@ -151,7 +164,7 @@ func redactKeyValues(msg string) string {
 		last = valueEnd
 		i = valueEnd - 1
 	}
-	if last == 0 {
+	if !started {
 		return msg
 	}
 	out.WriteString(msg[last:])
@@ -165,14 +178,34 @@ func redactKeyValues(msg string) string {
 func scanValueEnd(msg string, start int, wholeValue bool) int {
 	if wholeValue && start < len(msg) && (msg[start] == '[' || msg[start] == '{') {
 		// A signature header logged inside a structured value keeps its
-		// brackets: run to the matching closer so the whole value goes.
+		// brackets: run to the matching closer so the whole value goes. The
+		// search is bounded by the token, so an unclosed bracket cannot make
+		// this scan the rest of the message on every occurrence.
 		closer := byte(']')
 		if msg[start] == '{' {
 			closer = '}'
 		}
-		if idx := strings.IndexByte(msg[start:], closer); idx >= 0 {
+		// The search is bounded by a short window and by the end of the line,
+		// so a value with no closing bracket cannot make this scan the rest of
+		// the message for every occurrence on the line.
+		limit := start + maxWholeValueScan
+		if limit > len(msg) {
+			limit = len(msg)
+		}
+		for i := start; i < limit; i++ {
+			if msg[i] == '\n' {
+				limit = i
+				break
+			}
+		}
+		if idx := strings.IndexByte(msg[start:limit], closer); idx >= 0 {
 			return start + idx + 1
 		}
+		end := start
+		for end < limit && !isSpaceByte(msg[end]) {
+			end++
+		}
+		return end
 	}
 	end := start
 	for end < len(msg) {
@@ -197,7 +230,7 @@ func isWholeValueKey(name string) bool {
 	// Only the versioned signature headers carry a comma separated value. The
 	// AWS query parameters stop at &, or redacting one would swallow the rest
 	// of the query string.
-	return strings.Contains(normalizeKey(name), "signaturev")
+	return containsFoldSkippingSeparators(name, "signaturev")
 }
 
 // redactAuthScheme replaces the credential after Bearer or Basic, keeping the
@@ -216,7 +249,7 @@ func isKeyByte(c byte) bool {
 	switch {
 	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
 		return true
-	case c == '_' || c == '-' || c == '.' || c == '@' || c == '/':
+	case c == '_' || c == '-' || c == '.':
 		return true
 	}
 	return false
@@ -249,53 +282,127 @@ func trimPartialMarker(s string) string {
 		// Only trim when the text before it looks like the value a marker was
 		// replacing, so a legitimate trailing "[" survives.
 		prefix := s[:len(s)-cut]
-		if prefix != "" && strings.ContainsAny(prefix[len(prefix)-1:], "=:\"' \t") {
+		if prefix != "" && strings.ContainsAny(prefix[len(prefix)-1:], "=:\"' \t/@") {
 			return prefix
 		}
 	}
 	return s
 }
 
-func normalizeKey(key string) string {
-	var b strings.Builder
-	b.Grow(len(key))
-	for i := 0; i < len(key); i++ {
-		c := key[i]
-		if c == '_' || c == '-' {
-			continue
-		}
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		b.WriteByte(c)
-	}
-	return b.String()
-}
-
+// isSensitiveKey reports whether an attribute or key/value name is sensitive.
+// It works on the name in place: no normalised copy is built, because this runs
+// for every separator in every log line.
 func isSensitiveKey(key string) bool {
-	norm := normalizeKey(key)
-	if _, ok := sensitiveKeys[norm]; ok {
-		return true
+	if key == "" {
+		return false
+	}
+	for sensitive := range sensitiveKeys {
+		if equalFoldSkippingSeparators(key, sensitive) {
+			return true
+		}
 	}
 	for _, suffix := range sensitiveKeySuffixes {
-		if strings.HasSuffix(norm, suffix) {
+		if hasSuffixFoldSkippingSeparators(key, suffix) {
 			return true
 		}
 	}
 	// Header names such as x-amz-signature or x-accordrail-signature-v1 carry
 	// the sensitive word as one hyphenated segment. The rule is limited to the
-	// x- namespace so that diagnostics such as signature-version or
-	// credential-id are not treated as secrets.
-	lower := strings.ToLower(key)
-	if !strings.HasPrefix(lower, "x-") {
+	// x- namespace so diagnostics such as signature-version are left alone.
+	if !hasPrefixFold(key, "x-") {
 		return false
 	}
-	for _, segment := range strings.Split(lower, "-") {
+	for _, segment := range strings.Split(strings.ToLower(key), "-") {
 		if _, ok := sensitiveKeys[segment]; ok {
 			return true
 		}
 	}
 	return false
+}
+
+// equalFoldSkippingSeparators reports whether key equals want once '_' and '-'
+// are ignored and ASCII case is folded.
+func equalFoldSkippingSeparators(key, want string) bool {
+	i := 0
+	for j := 0; j < len(want); j++ {
+		for i < len(key) && (key[i] == '_' || key[i] == '-') {
+			i++
+		}
+		if i >= len(key) || lowerASCII(key[i]) != lowerASCII(want[j]) {
+			return false
+		}
+		i++
+	}
+	for ; i < len(key); i++ {
+		if key[i] != '_' && key[i] != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// hasSuffixFoldSkippingSeparators reports whether key ends with suffix once '_'
+// and '-' are ignored and ASCII case is folded.
+func hasSuffixFoldSkippingSeparators(key, suffix string) bool {
+	i := len(key) - 1
+	for j := len(suffix) - 1; j >= 0; j-- {
+		for i >= 0 && (key[i] == '_' || key[i] == '-') {
+			i--
+		}
+		if i < 0 || lowerASCII(key[i]) != lowerASCII(suffix[j]) {
+			return false
+		}
+		i--
+	}
+	return true
+}
+
+// containsFoldSkippingSeparators reports whether want appears in key once '_'
+// and '-' are ignored and ASCII case is folded.
+func containsFoldSkippingSeparators(key, want string) bool {
+	if want == "" {
+		return true
+	}
+	i := 0
+	for i < len(key) {
+		if key[i] == '_' || key[i] == '-' {
+			i++
+			continue
+		}
+		j := i
+		k := 0
+		for k < len(want) {
+			for j < len(key) && (key[j] == '_' || key[j] == '-') {
+				j++
+			}
+			if j >= len(key) || lowerASCII(key[j]) != lowerASCII(want[k]) {
+				break
+			}
+			j++
+			k++
+		}
+		if k == len(want) {
+			return true
+		}
+		i++
+	}
+	return false
+}
+
+func hasPrefixFold(key, prefix string) bool {
+	if len(key) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if lowerASCII(key[i]) != lowerASCII(prefix[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
 func containsFold(s, sub string) bool {

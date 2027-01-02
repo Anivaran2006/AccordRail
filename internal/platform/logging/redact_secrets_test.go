@@ -331,3 +331,41 @@ func TestSanitizeLeavesDiagnosticNamesAlone(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeNeverLeavesAPartialMarkerAtAnyLimit(t *testing.T) {
+	shapes := map[string]string{
+		"url":       "dial postgres://admin:dbpass@db.internal:5432/app" + strings.Repeat("z", 60),
+		"key":       "upstream failed with password=supersecret" + strings.Repeat("z", 60),
+		"bearer":    `upstream said Bearer "abc.def.ghi"` + strings.Repeat("z", 60),
+		"signature": "x-accordrail-signature-v1=t=1700000000,v1=deadbeef" + strings.Repeat("z", 60),
+	}
+	for name, raw := range shapes {
+		full := len(Sanitize(raw, 0))
+		for maxLen := 4; maxLen <= full; maxLen++ {
+			got := Sanitize(raw, maxLen)
+			if len(got) > maxLen {
+				t.Fatalf("%s maxLen %d: %d bytes", name, maxLen, len(got))
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("%s maxLen %d: invalid UTF-8 %q", name, maxLen, got)
+			}
+			body := strings.TrimSuffix(got, "...")
+			for cut := 1; cut < len(Redacted); cut++ {
+				if strings.HasSuffix(body, Redacted[:cut]) {
+					t.Fatalf("%s maxLen %d: partial marker %q in %q", name, maxLen, Redacted[:cut], got)
+				}
+			}
+		}
+	}
+}
+
+func TestSanitizeKeepsStatusCodesAfterPaths(t *testing.T) {
+	for _, in := range []string{
+		"request done GET /api/token: 200",
+		"denied GET /internal/secret: 403",
+	} {
+		if got := Sanitize(in, 0); got != in {
+			t.Errorf("Sanitize mangled %q into %q", in, got)
+		}
+	}
+}
