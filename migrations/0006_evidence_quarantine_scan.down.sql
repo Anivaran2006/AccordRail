@@ -1,0 +1,11 @@
+DROP TRIGGER IF EXISTS trg_evidence_scan_results_immutable ON evidence_scan_results;
+DROP FUNCTION IF EXISTS prevent_evidence_scan_result_mutation();
+DROP INDEX IF EXISTS idx_evidence_scan_results_evidence_created;
+DROP TABLE IF EXISTS evidence_scan_results;
+DROP INDEX IF EXISTS idx_evidence_scan_jobs_evidence;
+DROP INDEX IF EXISTS idx_evidence_scan_jobs_stale_lease;
+DROP INDEX IF EXISTS idx_evidence_scan_jobs_claimable;
+DROP TABLE IF EXISTS evidence_scan_jobs;
+DROP INDEX IF EXISTS idx_evidence_artifacts_state_created;
+DROP INDEX IF EXISTS idx_evidence_artifacts_org_created;
+DROP TABLE IF EXISTS evidence_artifacts;

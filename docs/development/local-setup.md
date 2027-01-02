@@ -75,6 +75,15 @@ Runtime expectations:
 - **No `.env` loading:** Pass required environment variables (`DATABASE_URL`, optional `HTTP_ADDR`, `LOG_LEVEL`, `ACCORDRAIL_ENV`) explicitly; `.env` files are excluded from the build context via `.dockerignore`.
 - **Keep local dev unchanged:** Continue using `make dev` for hot-loop local development.
 
+## Malware scanning (local default)
+
+No malware scanner provider is configured in local development by default. The evidence scanning lifecycle in `internal/evidence` and `internal/evidence/postgres` **fails closed**:
+
+- Newly registered evidence starts in `quarantined` status.
+- When no scanner is configured (or a `nil` scanner is passed to `evidence.NewWorker`), `evidence.UnconfiguredScanner` returns `indeterminate` with diagnostic code `scanner_not_configured` and parks the scan job as `dead_letter` (avoiding endless local retry loops).
+- Unscanned, unconfigured, `infected`, `unsupported`, `timeout`, `error`, and `indeterminate` evidence is **never** automatically marked `clean` and never bypasses quarantine.
+- `AuthorizeDownload` denies access to `quarantined` and `rejected` evidence until a configured scanner records an explicit `clean` outcome.
+
 ## Current boundaries
 
-The repository has no authentication, commercial API routes, business tables, object upload flow, or outbox processor yet. MinIO is available for later evidence work; the app does not currently use it. The first migration records only the migration foundation marker.
+The repository has no authentication, commercial API routes, object upload flow, or production malware scanner wiring yet. Evidence metadata validation, the quarantine/scanning lifecycle state machine, the provider-neutral `Scanner` boundary, and the PostgreSQL persistence layer (`migrations/0006_evidence_quarantine_scan.*`) are implemented; MinIO is available for later evidence upload integration. The first migration records only the migration foundation marker.
