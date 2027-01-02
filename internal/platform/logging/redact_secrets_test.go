@@ -1,0 +1,222 @@
+package logging
+
+import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
+	"strings"
+	"testing"
+)
+
+// The redactor must cover the credential shapes AccordRail itself emits:
+// webhook signatures, S3 presigned query parameters and quoted auth schemes.
+
+func TestSanitizeRedactsPresignedQueryParameters(t *testing.T) {
+	raw := "GET https://bucket.s3.amazonaws.com/key?X-Amz-Algorithm=AWS4-HMAC-SHA256" +
+		"&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260102%2Fus-east-1%2Fs3%2Faws4_request" +
+		"&X-Amz-Signature=9f8e7d6c5b4a3210" +
+		"&X-Amz-Security-Token=FwoGZXIvYXdzEXAMPLE" +
+		"&X-Amz-Expires=900"
+
+	got := Sanitize(raw, 0)
+
+	for _, secret := range []string{"AKIAIOSFODNN7EXAMPLE", "9f8e7d6c5b4a3210", "FwoGZXIvYXdzEXAMPLE"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("Sanitize left %q in %q", secret, got)
+		}
+	}
+	for _, keep := range []string{"X-Amz-Algorithm=AWS4-HMAC-SHA256", "X-Amz-Expires=900", "bucket.s3.amazonaws.com/key"} {
+		if !strings.Contains(got, keep) {
+			t.Fatalf("Sanitize removed benign part %q from %q", keep, got)
+		}
+	}
+}
+
+func TestSanitizeRedactsQuotedAuthSchemes(t *testing.T) {
+	tests := []struct {
+		name   string
+		raw    string
+		secret string
+	}{
+		{name: "quoted bearer", raw: `upstream said Bearer "abc.def.ghi"`, secret: "abc.def.ghi"},
+		{name: "single quoted bearer", raw: `upstream said Bearer 'abc.def.ghi'`, secret: "abc.def.ghi"},
+		{name: "quoted basic", raw: `proxy sent Basic "dXNlcjpwYXNz"`, secret: "dXNlcjpwYXNz"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Sanitize(tc.raw, 0)
+			if strings.Contains(got, tc.secret) {
+				t.Fatalf("Sanitize left %q in %q", tc.secret, got)
+			}
+			if !strings.Contains(got, Redacted) {
+				t.Fatalf("Sanitize did not mark a redaction in %q", got)
+			}
+		})
+	}
+}
+
+func TestLoggerRedactsAccordRailSpecificKeys(t *testing.T) {
+	var buf bytes.Buffer
+	logger := NewWithWriter(&buf, "info")
+
+	logger.Info("webhook delivered",
+		"x-accordrail-signature-v1", "t=1700000000,v1=deadbeefcafe",
+		"X-Amz-Signature", "9f8e7d6c5b4a3210",
+		"presigned_url", "https://bucket.s3.amazonaws.com/key?X-Amz-Signature=9f8e7d6c5b4a3210",
+		"webhook_secret", "whsec_123",
+		"hmac_secret", "hmac_456",
+	)
+
+	out := buf.String()
+	for _, secret := range []string{"deadbeefcafe", "9f8e7d6c5b4a3210", "whsec_123", "hmac_456"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("log output leaked %q: %s", secret, out)
+		}
+	}
+}
+
+func TestSanitizeKeepsBenignSignatureProse(t *testing.T) {
+	raw := "signature verification failed for the request body"
+	if got := Sanitize(raw, 0); got != raw {
+		t.Fatalf("Sanitize mangled benign prose: %q -> %q", raw, got)
+	}
+}
+
+func TestLoggerRedactsNestedGroupHeaders(t *testing.T) {
+	var buf bytes.Buffer
+	logger := NewWithWriter(&buf, "info")
+
+	logger.Info("inbound webhook", slog.Group("headers",
+		slog.String("x-accordrail-signature-v1", "t=1700000000,v1=deadbeefcafe"),
+		slog.String("content-type", "application/json"),
+	))
+
+	out := buf.String()
+	if strings.Contains(out, "deadbeefcafe") {
+		t.Fatalf("nested group leaked the signature: %s", out)
+	}
+	if !strings.Contains(out, "application/json") {
+		t.Fatalf("nested group lost a benign header: %s", out)
+	}
+}
+
+func TestSanitizeRedactsAWSSigV4AuthorizationHeader(t *testing.T) {
+	raw := "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260102/us-east-1/s3/aws4_request, " +
+		"SignedHeaders=host;x-amz-date, Signature=9f8e7d6c5b4a32109f8e7d6c5b4a3210"
+
+	got := Sanitize(raw, 0)
+	for _, secret := range []string{"AKIAIOSFODNN7EXAMPLE", "9f8e7d6c5b4a32109f8e7d6c5b4a3210"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("Sanitize left %q in %q", secret, got)
+		}
+	}
+	for _, keep := range []string{"AWS4-HMAC-SHA256", "SignedHeaders=host;x-amz-date"} {
+		if !strings.Contains(got, keep) {
+			t.Fatalf("Sanitize removed %q from %q", keep, got)
+		}
+	}
+}
+
+func TestSanitizeRedactsSecretsInsideJSON(t *testing.T) {
+	raw := `upstream rejected {"user":"ana","password":"hunter2","client_secret":"s3cr3t","attempt":2}`
+
+	got := Sanitize(raw, 0)
+	for _, secret := range []string{"hunter2", "s3cr3t"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("Sanitize left %q in %q", secret, got)
+		}
+	}
+	// The document must stay well formed after redaction.
+	var decoded map[string]any
+	start := strings.Index(got, "{")
+	if err := json.Unmarshal([]byte(got[start:]), &decoded); err != nil {
+		t.Fatalf("redacted JSON is not parseable: %v (%q)", err, got)
+	}
+	if decoded["user"] != "ana" || decoded["attempt"] != float64(2) {
+		t.Fatalf("redaction altered non-secret fields: %#v", decoded)
+	}
+}
+
+func TestSanitizeKeepsOrdinaryTelemetry(t *testing.T) {
+	tests := []string{
+		"token_count=42",
+		"expires_in=900",
+		"the signature verification failed",
+		"request_id=01J0 signature_version=v4",
+		"scanned 12 files, secrets_found=0",
+	}
+	for _, raw := range tests {
+		if got := Sanitize(raw, 0); got != raw {
+			t.Fatalf("Sanitize mangled %q into %q", raw, got)
+		}
+	}
+}
+
+func TestSanitizeRedactsEncodedCredentials(t *testing.T) {
+	raw := "url https://bucket.s3.amazonaws.com/key?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260102%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Expires=900"
+	got := Sanitize(raw, 0)
+	if strings.Contains(got, "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("Sanitize left the URL-encoded credential in %q", got)
+	}
+	if !strings.Contains(got, "X-Amz-Expires=900") {
+		t.Fatalf("Sanitize removed the expiry from %q", got)
+	}
+}
+
+func TestLogLineStaysParseableAfterRedaction(t *testing.T) {
+	var buf bytes.Buffer
+	logger := NewWithWriter(&buf, "info")
+	logger.Info("webhook delivery failed",
+		"event_id", "evt_001",
+		"x-accordrail-signature-v1", "t=1700000000,v1=deadbeefcafe",
+		"note", `retry with Bearer "abc.def.ghi"`,
+	)
+
+	var decoded map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &decoded); err != nil {
+		t.Fatalf("redacted log line is not valid JSON: %v (%s)", err, buf.String())
+	}
+	if decoded["event_id"] != "evt_001" {
+		t.Fatalf("non-secret field changed: %#v", decoded["event_id"])
+	}
+	if strings.Contains(buf.String(), "deadbeefcafe") || strings.Contains(buf.String(), "abc.def.ghi") {
+		t.Fatalf("log line leaked a secret: %s", buf.String())
+	}
+}
+
+func TestSanitizeSurvivesHostileInput(t *testing.T) {
+	long := strings.Repeat("x", 1<<20) + " token=supersecret"
+	if got := Sanitize(long, 0); strings.Contains(got, "supersecret") {
+		t.Fatal("Sanitize did not redact a secret at the end of a 1 MiB line")
+	}
+
+	invalid := string([]byte{0xff, 0xfe, ' ', 't', 'o', 'k', 'e', 'n', '=', 'a', 'b', 'c', 0x80})
+	if got := Sanitize(invalid, 0); strings.Contains(got, "abc") {
+		t.Fatalf("Sanitize did not redact next to invalid UTF-8: %q", got)
+	}
+
+	multi := "first line password=one\nsecond line token=two"
+	got := Sanitize(multi, 0)
+	if strings.Contains(got, "one") || strings.Contains(got, "two") {
+		t.Fatalf("Sanitize left a secret across lines: %q", got)
+	}
+	if strings.ContainsAny(got, "\n\r") {
+		t.Fatalf("Sanitize did not collapse the line break: %q", got)
+	}
+
+	if got := Sanitize("", 0); got != "" {
+		t.Fatalf("Sanitize(\"\") = %q", got)
+	}
+	if got := Sanitize("   ", 0); got != "" {
+		t.Fatalf("Sanitize(whitespace) = %q", got)
+	}
+}
+
+func TestSanitizeIsIdempotent(t *testing.T) {
+	raw := `login {"user":"ana","password":"hunter2"} Bearer "abc.def" X-Amz-Signature=9f8e`
+	once := Sanitize(raw, 0)
+	if twice := Sanitize(once, 0); twice != once {
+		t.Fatalf("Sanitize is not idempotent:\n once: %q\ntwice: %q", once, twice)
+	}
+}
