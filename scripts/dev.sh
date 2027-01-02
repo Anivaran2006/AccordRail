@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$repo_root"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
+cd "$repo_root" || exit 1
 
 # Preflight: required tools must exist before launching any child process.
 for cmd in go npm; do
