@@ -14,8 +14,7 @@ tmp
 *.pem
 *.key
 *.db
-*.sqlite
-*.sqlite3
+*.sqlite*
 *.sql.bak
 
 # Frontend, tooling, and local orchestration files not used by the Go image
