@@ -1,6 +1,8 @@
 package logging
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -23,5 +25,40 @@ func BenchmarkSanitizeRealistic(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		_ = Sanitize(benchRealistic, 0)
+	}
+}
+
+// adversarialPayload builds the kind of input that would make a backtracking
+// engine stall: long runs of separators, key prefixes, quotes and signature
+// markers with no match at the end.
+func adversarialPayload(kind string, n int) string {
+	switch kind {
+	case "equals":
+		return strings.Repeat("a=", n)
+	case "signature":
+		return strings.Repeat("signature", n)
+	case "quotes":
+		return strings.Repeat(`"password":`, n)
+	case "nearmiss":
+		return strings.Repeat("token_count=1 ", n)
+	case "url":
+		return strings.Repeat("http://a:b@", n)
+	case "scheme":
+		return strings.Repeat("bearer ", n)
+	}
+	return ""
+}
+
+func BenchmarkSanitizeAdversarial(b *testing.B) {
+	for _, kind := range []string{"equals", "signature", "quotes", "nearmiss", "url", "scheme"} {
+		for _, size := range []int{1 << 10, 1 << 14, 1 << 18} {
+			payload := adversarialPayload(kind, size)
+			b.Run(kind+"/"+strconv.Itoa(size), func(b *testing.B) {
+				b.SetBytes(int64(len(payload)))
+				for i := 0; i < b.N; i++ {
+					_ = Sanitize(payload, 0)
+				}
+			})
+		}
 	}
 }
