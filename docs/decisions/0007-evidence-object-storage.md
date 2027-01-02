@@ -23,4 +23,4 @@ The platform can scale document storage independently while preserving relationa
 
 ## Validation required
 
-Select production provider, bucket policy, encryption/key ownership, size/type limits, scanning, retention, residency, and signed access duration with security and product owners. No evidence upload is implemented yet.
+Select production provider, bucket policy, encryption/key ownership, size/type limits, malware scanner provider, retention, residency, and signed access duration with security and product owners. Evidence metadata validation, the fail-closed quarantine/scanning lifecycle, the provider-neutral `Scanner` boundary, and PostgreSQL metadata/scan-job persistence (`migrations/0006_evidence_quarantine_scan.*`) are implemented; S3 object upload/download wiring is not implemented yet.

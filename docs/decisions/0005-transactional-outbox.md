@@ -19,8 +19,8 @@ Propose writing business state and an outbox event in the same PostgreSQL transa
 
 ## Consequences
 
-Database and event intent remain atomic. Consumers and external side effects still require idempotency; exactly-once delivery is not promised. The repository currently has no outbox schema or worker processor.
+Database and event intent remain atomic. Consumers and external side effects still require idempotency; exactly-once delivery is not promised. An initial PostgreSQL outbox schema (`migrations/0002_transactional_outbox.up.sql`), per-aggregate ordering partial index (`migrations/0003_outbox_aggregate_ordering.up.sql`), and store/worker implementation (`internal/workflow/outbox`) exist, while domain producers and registered handlers are not yet wired.
 
 ## Validation required
 
-Validate event envelope, ordering, claim/lease strategy, retry policy, retention, poison-event handling, and integration publication guarantees with the first concrete workflow.
+Validate event envelope, per-aggregate ordering semantics under real traffic, claim/lease strategy, retry policy, retention, poison-event handling, and integration publication guarantees with the first concrete workflow.

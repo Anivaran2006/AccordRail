@@ -3,6 +3,7 @@ package outbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -268,4 +269,231 @@ func TestWorkerGracefulShutdownDrainsAndCancels(t *testing.T) {
 		t.Fatalf("expected 1 failed event after grace cancellation, got %d", len(store2.failed))
 	}
 	store2.mu.Unlock()
+}
+
+type fakeMetrics struct {
+	mu          sync.Mutex
+	claimed     int
+	claimErrors int
+	inFlight    int64
+	maxInFlight int64
+	outcomes    map[string]int
+	durations   map[string][]time.Duration
+}
+
+func newFakeMetrics() *fakeMetrics {
+	return &fakeMetrics{
+		outcomes:  make(map[string]int),
+		durations: make(map[string][]time.Duration),
+	}
+}
+
+func (m *fakeMetrics) AddOutboxClaimed(n int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.claimed += n
+}
+
+func (m *fakeMetrics) IncOutboxClaimErrors() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.claimErrors++
+}
+
+func (m *fakeMetrics) IncOutboxInFlight() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.inFlight++
+	if m.inFlight > m.maxInFlight {
+		m.maxInFlight = m.inFlight
+	}
+}
+
+func (m *fakeMetrics) DecOutboxInFlight() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.inFlight--
+}
+
+func (m *fakeMetrics) RecordOutboxOutcome(outcome string, duration time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.outcomes[outcome]++
+	m.durations[outcome] = append(m.durations[outcome], duration)
+}
+
+type configurableStore struct {
+	mu          sync.Mutex
+	claimErr    error
+	events      []Event
+	ackErr      error
+	failErr     error
+	failStatus  Status
+	claimCalled int
+}
+
+func (s *configurableStore) ClaimBatch(ctx context.Context, workerID string, leaseDuration time.Duration, batchSize int) ([]Event, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.claimCalled++
+	if s.claimErr != nil {
+		return nil, s.claimErr
+	}
+	if len(s.events) == 0 {
+		return nil, nil
+	}
+	out := s.events
+	s.events = nil
+	return out, nil
+}
+
+func (s *configurableStore) Ack(ctx context.Context, event Event) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ackErr
+}
+
+func (s *configurableStore) Fail(ctx context.Context, event Event, cause error, nextAttemptAt time.Time) (Status, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failErr != nil {
+		return "", s.failErr
+	}
+	return s.failStatus, nil
+}
+
+func TestWorkerMetricsOutcomes(t *testing.T) {
+	tests := []struct {
+		name        string
+		handleErr   error
+		ackErr      error
+		failErr     error
+		failStatus  Status
+		wantOutcome string
+	}{
+		{name: "succeeded after ack", wantOutcome: metricOutcomeSucceeded},
+		{name: "ack lease lost", ackErr: ErrLeaseLost, wantOutcome: metricOutcomeLeaseLost},
+		{name: "ack store error", ackErr: errors.New("connection reset"), wantOutcome: metricOutcomeStoreError},
+		{name: "failed after fail update", handleErr: errors.New("boom"), failStatus: StatusFailed, wantOutcome: metricOutcomeFailed},
+		{name: "dead letter after fail update", handleErr: errors.New("boom"), failStatus: StatusDeadLetter, wantOutcome: metricOutcomeDeadLetter},
+		{name: "fail lease lost", handleErr: errors.New("boom"), failErr: ErrLeaseLost, wantOutcome: metricOutcomeLeaseLost},
+		{name: "fail store error", handleErr: errors.New("boom"), failErr: errors.New("write timeout"), wantOutcome: metricOutcomeStoreError},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &configurableStore{
+				events:     makeFakeEvents(1),
+				ackErr:     tc.ackErr,
+				failErr:    tc.failErr,
+				failStatus: tc.failStatus,
+			}
+			reg := NewRegistry()
+			_ = reg.Register("test.event", HandlerFunc(func(ctx context.Context, event Event) error {
+				time.Sleep(2 * time.Millisecond)
+				return tc.handleErr
+			}))
+			rec := newFakeMetrics()
+			cfg := Config{
+				WorkerID:       "w1",
+				BatchSize:      1,
+				MaxConcurrency: 1,
+				PollInterval:   5 * time.Millisecond,
+				LeaseDuration:  500 * time.Millisecond,
+				HandlerTimeout: 400 * time.Millisecond,
+				ShutdownGrace:  400 * time.Millisecond,
+				Retry:          DefaultRetryPolicy(),
+				Metrics:        rec,
+			}
+			w, err := newWorker(store, reg, nil, cfg)
+			if err != nil {
+				t.Fatalf("newWorker() error = %v", err)
+			}
+
+			w.processOne(context.Background(), store.events[0])
+
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			if rec.inFlight != 0 {
+				t.Fatalf("inFlight = %d, want 0", rec.inFlight)
+			}
+			if rec.maxInFlight != 1 {
+				t.Fatalf("maxInFlight = %d, want 1", rec.maxInFlight)
+			}
+			if got := rec.outcomes[tc.wantOutcome]; got != 1 {
+				t.Fatalf("outcome[%q] = %d, want 1 (all: %v)", tc.wantOutcome, got, rec.outcomes)
+			}
+			if len(rec.outcomes) != 1 {
+				t.Fatalf("expected only outcome %q, got %v", tc.wantOutcome, rec.outcomes)
+			}
+			if len(rec.durations[tc.wantOutcome]) != 1 || rec.durations[tc.wantOutcome][0] <= 0 {
+				t.Fatalf("expected positive duration observation for %q, got %v", tc.wantOutcome, rec.durations[tc.wantOutcome])
+			}
+		})
+	}
+}
+
+func TestWorkerMetricsClaimSuccessAndError(t *testing.T) {
+	// ClaimBatch error increments claimErrors and does not increment claimed.
+	errStore := &configurableStore{claimErr: errors.New("db unavailable")}
+	reg := NewRegistry()
+	_ = reg.Register("test.event", HandlerFunc(func(ctx context.Context, event Event) error { return nil }))
+	rec := newFakeMetrics()
+	cfg := Config{
+		WorkerID:       "w1",
+		BatchSize:      2,
+		MaxConcurrency: 2,
+		PollInterval:   10 * time.Millisecond,
+		LeaseDuration:  500 * time.Millisecond,
+		HandlerTimeout: 400 * time.Millisecond,
+		ShutdownGrace:  400 * time.Millisecond,
+		Retry:          DefaultRetryPolicy(),
+		Metrics:        rec,
+	}
+	w, err := newWorker(errStore, reg, nil, cfg)
+	if err != nil {
+		t.Fatalf("newWorker() error = %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	if err := w.Run(ctx); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	rec.mu.Lock()
+	if rec.claimErrors == 0 {
+		t.Fatal("expected claimErrors > 0 when ClaimBatch fails")
+	}
+	if rec.claimed != 0 {
+		t.Fatalf("claimed = %d, want 0 when ClaimBatch fails", rec.claimed)
+	}
+	rec.mu.Unlock()
+
+	// Successful ClaimBatch increments claimed by the exact number of returned events.
+	okStore := &configurableStore{events: makeFakeEvents(3)}
+	rec2 := newFakeMetrics()
+	cfg2 := cfg
+	cfg2.Metrics = rec2
+	w2, err := newWorker(okStore, reg, nil, cfg2)
+	if err != nil {
+		t.Fatalf("newWorker() error = %v", err)
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 35*time.Millisecond)
+	defer cancel2()
+	if err := w2.Run(ctx2); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	rec2.mu.Lock()
+	defer rec2.mu.Unlock()
+	if rec2.claimed != 3 {
+		t.Fatalf("claimed = %d, want 3", rec2.claimed)
+	}
+	if rec2.claimErrors != 0 {
+		t.Fatalf("claimErrors = %d, want 0", rec2.claimErrors)
+	}
+	if rec2.outcomes[metricOutcomeSucceeded] != 3 {
+		t.Fatalf("succeeded = %d, want 3", rec2.outcomes[metricOutcomeSucceeded])
+	}
+	if rec2.inFlight != 0 {
+		t.Fatalf("inFlight = %d, want 0", rec2.inFlight)
+	}
 }

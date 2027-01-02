@@ -9,7 +9,8 @@
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "test:system-status": "node --test --experimental-strip-types src/app/api/system-status/route.test.mjs"
   },
   "dependencies": {
     "lucide-react": "^1.98.0",
@@ -22,7 +23,7 @@
     "@types/node": "^22.15.30",
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",
-    "eslint": "^9.39.1",
+    "eslint": "^10.17.0",
     "eslint-config-next": "^16.1.1",
     "prettier": "^3.6.2",
     "typescript": "^5.9.3"

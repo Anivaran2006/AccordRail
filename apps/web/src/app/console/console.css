@@ -226,6 +226,17 @@
   gap: 8px;
 }
 
+.system-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 2px;
+}
+
+.system-status .badge {
+  white-space: nowrap;
+}
+
 .search-trigger {
   display: inline-flex;
   align-items: center;
@@ -1298,6 +1309,11 @@
   .search-trigger .kbd {
     display: none;
   }
+  .system-status .badge {
+    max-width: 116px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 }
 
 @media (max-width: 640px) {
@@ -1320,6 +1336,9 @@
   }
   .demo-pill {
     display: none;
+  }
+  .system-status .badge {
+    max-width: 86px;
   }
   .avatar-name {
     display: none;

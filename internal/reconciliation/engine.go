@@ -2,40 +2,47 @@ package reconciliation
 
 import (
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
+
+	"github.com/Raizeo/AccordRail/internal/platform/money"
 )
 
-// Reconcile applies the rule set named by in.RuleSetVersion.
+// ruleSetV1 is the released behaviour of RuleSetV1. Do not change its results:
+// a change to the rules is a new RuleSet.
+type ruleSetV1 struct{}
+
+func (ruleSetV1) Version() string { return RuleSetV1 }
+
+// Reconcile applies the v1 rules.
 //
 // Input that cannot be evaluated returns an error and no run. A contract and an
 // invoice in different currencies is a finding, not an error: the run records a
 // currency_mismatch and skips the rules that would compare amounts across the
 // two currencies. An invoice whose own amounts use different currencies is
 // rejected with ErrCurrencyMismatch.
-func Reconcile(in ReconciliationInput) (ReconciliationRun, error) {
+func (ruleSetV1) Reconcile(in ReconciliationInput) (ReconciliationRun, error) {
 	if err := validate(in); err != nil {
 		return ReconciliationRun{}, err
 	}
 	// Drop any monotonic reading and zone name so equal instants encode equally.
 	in.EvaluatedAt = in.EvaluatedAt.UTC().Round(0)
 
-	sameCurrency := in.ContractUnitPrice.Currency == in.InvoicedSubtotal.Currency
+	sameCurrency := in.ContractUnitPrice.Currency() == in.InvoicedSubtotal.Currency()
 
 	// Both products are computed before any finding so that an input is either
 	// evaluated in full or rejected.
-	invoicedLines, err := multiply(in.InvoicedQuantity, in.InvoicedUnitPrice.MinorUnits)
+	invoicedLines, err := in.InvoicedUnitPrice.MulInt64(in.InvoicedQuantity)
 	if err != nil {
 		return ReconciliationRun{}, fmt.Errorf("invoiced quantity times unit price: %w", err)
 	}
-	invoicedSum, err := add(in.InvoicedSubtotal.MinorUnits, in.InvoicedTax.MinorUnits)
+	invoicedSum, err := in.InvoicedSubtotal.Add(in.InvoicedTax)
 	if err != nil {
 		return ReconciliationRun{}, fmt.Errorf("invoiced subtotal plus tax: %w", err)
 	}
-	var acceptedValue int64
+	var acceptedValue money.Money
 	if sameCurrency {
-		acceptedValue, err = multiply(in.AcceptedQuantity, in.ContractUnitPrice.MinorUnits)
+		acceptedValue, err = in.ContractUnitPrice.MulInt64(in.AcceptedQuantity)
 		if err != nil {
 			return ReconciliationRun{}, fmt.Errorf("accepted quantity times contract price: %w", err)
 		}
@@ -53,15 +60,16 @@ func Reconcile(in ReconciliationInput) (ReconciliationRun, error) {
 		})
 	}
 
-	currency := in.InvoicedSubtotal.Currency
+	currency := in.InvoicedSubtotal.Currency().Code()
+	contractCurrency := in.ContractUnitPrice.Currency().Code()
 	if !sameCurrency {
 		found = append(found, Discrepancy{
 			Category:       CategoryCurrencyMismatch,
-			Expected:       in.ContractUnitPrice.Currency,
+			Expected:       contractCurrency,
 			Actual:         currency,
 			UnitOrCurrency: "currency",
 			Explanation: fmt.Sprintf("The agreement is priced in %s but the invoice is in %s; prices and amounts were not compared.",
-				in.ContractUnitPrice.Currency, currency),
+				contractCurrency, currency),
 		})
 	}
 
@@ -92,28 +100,28 @@ func Reconcile(in ReconciliationInput) (ReconciliationRun, error) {
 			fmt.Sprintf("Invoiced %d %s although %d were accepted.", invoiced, in.Unit, accepted))
 	}
 
-	if sameCurrency && in.InvoicedUnitPrice.MinorUnits != in.ContractUnitPrice.MinorUnits {
-		compare(CategoryUnitPriceMismatch, in.ContractUnitPrice.MinorUnits, in.InvoicedUnitPrice.MinorUnits, currency,
+	if sameCurrency && in.InvoicedUnitPrice.Amount() != in.ContractUnitPrice.Amount() {
+		compare(CategoryUnitPriceMismatch, in.ContractUnitPrice.Amount(), in.InvoicedUnitPrice.Amount(), currency,
 			fmt.Sprintf("The invoiced unit price is %d %s minor units; the agreement says %d.",
-				in.InvoicedUnitPrice.MinorUnits, currency, in.ContractUnitPrice.MinorUnits))
+				in.InvoicedUnitPrice.Amount(), currency, in.ContractUnitPrice.Amount()))
 	}
 
-	if in.InvoicedSubtotal.MinorUnits != invoicedLines {
-		compare(CategoryInvoiceSubtotalMismatch, invoicedLines, in.InvoicedSubtotal.MinorUnits, currency,
+	if in.InvoicedSubtotal.Amount() != invoicedLines.Amount() {
+		compare(CategoryInvoiceSubtotalMismatch, invoicedLines.Amount(), in.InvoicedSubtotal.Amount(), currency,
 			fmt.Sprintf("The invoice subtotal is %d %s minor units, but its quantity times its unit price is %d.",
-				in.InvoicedSubtotal.MinorUnits, currency, invoicedLines))
+				in.InvoicedSubtotal.Amount(), currency, invoicedLines.Amount()))
 	}
 
-	if sameCurrency && in.InvoicedSubtotal.MinorUnits != acceptedValue {
-		compare(CategoryInvoiceAmountMismatch, acceptedValue, in.InvoicedSubtotal.MinorUnits, currency,
+	if sameCurrency && in.InvoicedSubtotal.Amount() != acceptedValue.Amount() {
+		compare(CategoryInvoiceAmountMismatch, acceptedValue.Amount(), in.InvoicedSubtotal.Amount(), currency,
 			fmt.Sprintf("The accepted quantity at the agreed price is %d %s minor units; the invoice subtotal is %d.",
-				acceptedValue, currency, in.InvoicedSubtotal.MinorUnits))
+				acceptedValue.Amount(), currency, in.InvoicedSubtotal.Amount()))
 	}
 
-	if in.InvoicedTotal.MinorUnits != invoicedSum {
-		compare(CategoryInvoiceTotalMismatch, invoicedSum, in.InvoicedTotal.MinorUnits, currency,
+	if in.InvoicedTotal.Amount() != invoicedSum.Amount() {
+		compare(CategoryInvoiceTotalMismatch, invoicedSum.Amount(), in.InvoicedTotal.Amount(), currency,
 			fmt.Sprintf("The invoice total is %d %s minor units, but its subtotal plus tax is %d.",
-				in.InvoicedTotal.MinorUnits, currency, invoicedSum))
+				in.InvoicedTotal.Amount(), currency, invoicedSum.Amount()))
 	}
 
 	return ReconciliationRun{Input: in, Status: statusFor(found), Discrepancies: found}, nil
@@ -134,9 +142,6 @@ func statusFor(found []Discrepancy) Status {
 }
 
 func validate(in ReconciliationInput) error {
-	if in.RuleSetVersion != RuleSetV1 {
-		return fmt.Errorf("%w: %q", ErrUnknownRuleSet, in.RuleSetVersion)
-	}
 	for _, field := range []struct{ name, value string }{
 		{"transaction ID", in.TransactionID},
 		{"agreement version ID", in.AgreementVersionID},
@@ -169,7 +174,7 @@ func validate(in ReconciliationInput) error {
 
 	for _, field := range []struct {
 		name   string
-		amount Money
+		amount money.Money
 	}{
 		{"contract unit price", in.ContractUnitPrice},
 		{"invoiced unit price", in.InvoicedUnitPrice},
@@ -177,46 +182,19 @@ func validate(in ReconciliationInput) error {
 		{"invoiced tax", in.InvoicedTax},
 		{"invoiced total", in.InvoicedTotal},
 	} {
-		if field.amount.MinorUnits < 0 {
-			return fmt.Errorf("%w: %s", ErrNegativeValue, field.name)
+		if !field.amount.Currency().IsValid() {
+			return fmt.Errorf("%w: %s", ErrInvalidCurrency, field.name)
 		}
-		if !isCurrencyCode(field.amount.Currency) {
-			return fmt.Errorf("%w: %s needs a three-letter upper-case currency code", ErrInvalidInput, field.name)
+		if field.amount.IsNegative() {
+			return fmt.Errorf("%w: %s", ErrNegativeValue, field.name)
 		}
 	}
 
-	invoiceCurrency := in.InvoicedSubtotal.Currency
-	for _, amount := range []Money{in.InvoicedUnitPrice, in.InvoicedTax, in.InvoicedTotal} {
-		if amount.Currency != invoiceCurrency {
-			return fmt.Errorf("%w: %s and %s", ErrCurrencyMismatch, invoiceCurrency, amount.Currency)
+	invoiceCurrency := in.InvoicedSubtotal.Currency()
+	for _, amount := range []money.Money{in.InvoicedUnitPrice, in.InvoicedTax, in.InvoicedTotal} {
+		if amount.Currency() != invoiceCurrency {
+			return fmt.Errorf("%w: %s and %s", ErrCurrencyMismatch, invoiceCurrency.Code(), amount.Currency().Code())
 		}
 	}
 	return nil
-}
-
-func isCurrencyCode(code string) bool {
-	if len(code) != 3 {
-		return false
-	}
-	for i := 0; i < len(code); i++ {
-		if code[i] < 'A' || code[i] > 'Z' {
-			return false
-		}
-	}
-	return true
-}
-
-// multiply and add expect non-negative operands, which validate guarantees.
-func multiply(a, b int64) (int64, error) {
-	if a != 0 && b > math.MaxInt64/a {
-		return 0, ErrOverflow
-	}
-	return a * b, nil
-}
-
-func add(a, b int64) (int64, error) {
-	if b > math.MaxInt64-a {
-		return 0, ErrOverflow
-	}
-	return a + b, nil
 }

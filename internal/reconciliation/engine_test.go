@@ -15,11 +15,25 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Raizeo/AccordRail/internal/platform/money"
 )
 
 var evaluatedAt = time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
 
-func usd(minor int64) Money { return Money{MinorUnits: minor, Currency: "USD"} }
+func mustMoney(minor int64, code string) money.Money {
+	cur, err := money.ParseCurrency(code)
+	if err != nil {
+		panic(err)
+	}
+	m, err := money.New(minor, cur)
+	if err != nil {
+		panic(err)
+	}
+	return m
+}
+
+func usd(minor int64) money.Money { return mustMoney(minor, "USD") }
 
 // exactMatch is 10,000 components at USD 2.50, all delivered, accepted and
 // invoiced, with 10% tax.
@@ -112,14 +126,31 @@ func TestReconcile(t *testing.T) {
 			{CategoryInvoiceTotalMismatch, "2750000", "2750100", "100"},
 		}},
 		{"currency mismatch compares no amounts across currencies", func(in *ReconciliationInput) {
-			for _, amount := range []*Money{&in.InvoicedUnitPrice, &in.InvoicedSubtotal, &in.InvoicedTax, &in.InvoicedTotal} {
-				amount.Currency = "EUR"
-			}
-			in.InvoicedUnitPrice.MinorUnits = 999
-			in.InvoicedSubtotal.MinorUnits, in.InvoicedTotal.MinorUnits = 9_990_000, 10_240_000
+			in.InvoicedUnitPrice = mustMoney(999, "EUR")
+			in.InvoicedSubtotal = mustMoney(9_990_000, "EUR")
+			in.InvoicedTax = mustMoney(250_000, "EUR")
+			in.InvoicedTotal = mustMoney(10_240_000, "EUR")
 		}, StatusDiscrepancyDetected, []finding{
 			{CategoryCurrencyMismatch, "USD", "EUR", ""},
 		}},
+		{"JPY zero-decimal currency exact match", func(in *ReconciliationInput) {
+			in.ContractedQuantity, in.DeliveredQuantity, in.AcceptedQuantity = 10, 10, 10
+			in.ContractUnitPrice = mustMoney(1500, "JPY")
+			in.InvoicedQuantity = 10
+			in.InvoicedUnitPrice = mustMoney(1500, "JPY")
+			in.InvoicedSubtotal = mustMoney(15_000, "JPY")
+			in.InvoicedTax = mustMoney(1_500, "JPY")
+			in.InvoicedTotal = mustMoney(16_500, "JPY")
+		}, StatusMatched, nil},
+		{"KWD three-decimal currency exact match", func(in *ReconciliationInput) {
+			in.ContractedQuantity, in.DeliveredQuantity, in.AcceptedQuantity = 4, 4, 4
+			in.ContractUnitPrice = mustMoney(1250, "KWD")
+			in.InvoicedQuantity = 4
+			in.InvoicedUnitPrice = mustMoney(1250, "KWD")
+			in.InvoicedSubtotal = mustMoney(5000, "KWD")
+			in.InvoicedTax = mustMoney(0, "KWD")
+			in.InvoicedTotal = mustMoney(5000, "KWD")
+		}, StatusMatched, nil},
 		{"largest amount that fits", func(in *ReconciliationInput) {
 			in.ContractedQuantity, in.DeliveredQuantity, in.AcceptedQuantity = 1, 1, 1
 			in.ContractUnitPrice = usd(math.MaxInt64)
@@ -171,8 +202,8 @@ func TestReconcileRejects(t *testing.T) {
 		}, ErrInvalidInput},
 		{"negative quantity", func(in *ReconciliationInput) { in.AcceptedQuantity = -1 }, ErrNegativeValue},
 		{"negative amount", func(in *ReconciliationInput) { in.InvoicedTax = usd(-1) }, ErrNegativeValue},
-		{"bad currency code", func(in *ReconciliationInput) { in.ContractUnitPrice.Currency = "usd" }, ErrInvalidInput},
-		{"mixed invoice currencies", func(in *ReconciliationInput) { in.InvoicedTax.Currency = "EUR" }, ErrCurrencyMismatch},
+		{"unsupported or zero-value currency", func(in *ReconciliationInput) { in.ContractUnitPrice = money.Money{} }, money.ErrInvalidCurrency},
+		{"mixed invoice currencies", func(in *ReconciliationInput) { in.InvoicedTax = mustMoney(250_000, "EUR") }, ErrCurrencyMismatch},
 		{"invoice product overflows", func(in *ReconciliationInput) {
 			in.InvoicedQuantity, in.InvoicedUnitPrice = math.MaxInt64, usd(2)
 		}, ErrOverflow},
@@ -242,9 +273,9 @@ func TestInvariants(t *testing.T) {
 		in.ContractUnitPrice, in.InvoicedUnitPrice = usd(pick()), usd(pick())
 		in.InvoicedSubtotal, in.InvoicedTax, in.InvoicedTotal = usd(pick()), usd(pick()), usd(pick())
 
-		sum := new(big.Int).Add(big.NewInt(in.InvoicedSubtotal.MinorUnits), big.NewInt(in.InvoicedTax.MinorUnits))
-		tooLarge := !product(in.InvoicedQuantity, in.InvoicedUnitPrice.MinorUnits).IsInt64() ||
-			!product(in.AcceptedQuantity, in.ContractUnitPrice.MinorUnits).IsInt64() || !sum.IsInt64()
+		sum := new(big.Int).Add(big.NewInt(in.InvoicedSubtotal.Amount()), big.NewInt(in.InvoicedTax.Amount()))
+		tooLarge := !product(in.InvoicedQuantity, in.InvoicedUnitPrice.Amount()).IsInt64() ||
+			!product(in.AcceptedQuantity, in.ContractUnitPrice.Amount()).IsInt64() || !sum.IsInt64()
 
 		run, err := Reconcile(in)
 		if tooLarge {
@@ -302,5 +333,57 @@ func TestPackageStaysPure(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestReconcileJSONRoundTripCrossExponent(t *testing.T) {
+	for _, tc := range []struct {
+		code       string
+		unitPrice  int64
+		qty        int64
+		tax        int64
+		wantAmount string
+	}{
+		{code: "JPY", unitPrice: 1500, qty: 2, tax: 300, wantAmount: "1500"},
+		{code: "USD", unitPrice: 250, qty: 4, tax: 100, wantAmount: "2.50"},
+		{code: "KWD", unitPrice: 1250, qty: 3, tax: 0, wantAmount: "1.250"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			in := ReconciliationInput{
+				TransactionID:      "txn-" + tc.code,
+				AgreementVersionID: "agreement-1-v1",
+				InvoiceID:          "inv-1",
+				RuleSetVersion:     RuleSetV1,
+				EvaluatedAt:        evaluatedAt,
+				Unit:               "units",
+				ContractedQuantity: tc.qty,
+				ContractUnitPrice:  mustMoney(tc.unitPrice, tc.code),
+				DeliveredQuantity:  tc.qty,
+				AcceptedQuantity:   tc.qty,
+				InvoicedQuantity:   tc.qty,
+				InvoicedUnitPrice:  mustMoney(tc.unitPrice, tc.code),
+				InvoicedSubtotal:   mustMoney(tc.unitPrice*tc.qty, tc.code),
+				InvoicedTax:        mustMoney(tc.tax, tc.code),
+				InvoicedTotal:      mustMoney(tc.unitPrice*tc.qty+tc.tax, tc.code),
+			}
+			run, err := Reconcile(in)
+			if err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+			data, err := json.Marshal(run)
+			if err != nil {
+				t.Fatalf("Marshal() error = %v", err)
+			}
+			var decoded ReconciliationRun
+			if err := json.Unmarshal(data, &decoded); err != nil {
+				t.Fatalf("Unmarshal() error = %v", err)
+			}
+			if !reflect.DeepEqual(decoded, run) {
+				t.Fatalf("round-trip mismatch:\n got: %+v\nwant: %+v", decoded, run)
+			}
+			if decoded.Input.ContractUnitPrice.String() != tc.wantAmount {
+				t.Fatalf("ContractUnitPrice.String() = %q, want %q", decoded.Input.ContractUnitPrice.String(), tc.wantAmount)
+			}
+		})
 	}
 }

@@ -205,6 +205,9 @@ The initial agreement domain implementation enforces these invariants:
 - Lifecycle transitions are `DRAFT` to `PROPOSED`, `PROPOSED` to `ACTIVE`, and `ACTIVE` to `EXPIRED` or `TERMINATED`. `EXPIRED` and `TERMINATED` are terminal states.
 - A version requires an effective timestamp. Its expiration timestamp is optional and, when present, must not precede the effective timestamp.
 - Effective, expiration, and delivery-deadline timestamps are normalized to UTC.
+- Each line item carries a trimmed, non-empty stable `lineID` (unique within a `Terms` snapshot) and `unit` of measure so amendments and downstream reconciliation can trace lines reliably.
+- Amendments are rejected once an agreement is `EXPIRED` or `TERMINATED`, and an amendment's `effectiveAt` must not precede the previous version's `effectiveAt`.
+- Each created version carries a versioned canonical SHA-256 content digest (`accordrail-agreement-version-v1`) covering its snapshot fields (including `lineID` and `unit`) for tamper detection. This digest verifies integrity only and is not a digital signature or proof of non-repudiation.
 
 ## 5. Commercial Transaction Domain
 
@@ -577,6 +580,32 @@ Discrepancies must be explicit records, not just warning messages.
 - When the invoice currency differs from the agreement currency, prices and amounts are not compared across them.
 - Tax is checked only as subtotal plus tax equals total; no tax rate rule exists yet. Discounts, adjustments and dispatched quantity are not yet covered.
 - A run never approves a settlement.
+
+### 10.5 Rule-set versions and replay
+
+Each released rule set is a `RuleSet` registered under a fixed version, `v` followed by a number. A run names one version and only that rule set is applied. An unregistered version is an error; there is no fallback to another or a newer version.
+
+`Replay` takes the `input` object of an encoded run and evaluates it under the version recorded there. The input and the run are encoded with `encoding/json` from structs, so field order is fixed, and the evaluation timestamp is stored in UTC. A replay request with an unknown field is rejected.
+
+The v1 replay format records each amount as integer `minor_units` and a `currency` code. Replay also accepts the shared money type’s decimal string `amount` with a currency. A single price cannot contain both forms. Re-encoding a v1 input always uses the original minor units so historical records remain reproducible.
+
+To introduce a new version:
+
+1. Add a type implementing `RuleSet` in its own file, and register it next to the earlier versions. Keep the earlier versions registered.
+2. Do not change the results of a released version, including through helpers or validation it shares with the new one. Copy what has to differ.
+3. A new input, run or discrepancy field must be tagged `omitempty` and left empty by earlier versions, so that their encoded form does not change.
+4. Add golden runs for the new version under `internal/reconciliation/testdata/`, and leave the existing golden files as they are.
+
+A fix that changes any result of a released version is also a new version.
+
+### 10.6 Tax Rounding, Discounts, and Adjustments (`v2-tax-adjustments`)
+
+`internal/reconciliation/adjustments.go` adds a pure, float-free financial rules entry point (`ReconcileAdjustments`) without altering `RuleSetV1`:
+
+- Exact rates use rational `Numerator / Denominator` values (including `BasisPoints`) evaluated with `math/big` and explicit `RoundingMode` (`half_even`, `half_up`, `half_down`).
+- Discounts declare fixed vs rational-rate kind and explicit `before_tax` vs `after_tax` ordering.
+- Credit and debit memos require unique adjustment IDs, matching currency, a reason code, and an invoice reference; unknown invoice references produce `unmatched_adjustment_reference` and are not applied to net payable.
+- `net_payable = subtotal - discount + tax - credits + debits` is computed with exact arbitrary-precision integers and checked for `int64` overflow, with default tolerance `0`.
 
 ## 11. Dispute Domain
 

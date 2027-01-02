@@ -19,6 +19,7 @@ type AgreementVersion struct {
 	effectiveAt time.Time
 	expiresAt   time.Time
 	terms       Terms
+	digest      VersionDigest
 }
 
 func newAgreementVersion(number int64, input VersionInput) (AgreementVersion, error) {
@@ -36,12 +37,18 @@ func newAgreementVersion(number int64, input VersionInput) (AgreementVersion, er
 			return AgreementVersion{}, fmt.Errorf("%w: expiration precedes effective time", ErrInvalidVersion)
 		}
 	}
-	return AgreementVersion{
+	version := AgreementVersion{
 		number:      number,
 		effectiveAt: effectiveAt,
 		expiresAt:   expiresAt,
 		terms:       input.Terms.clone(),
-	}, nil
+	}
+	digest, err := computeVersionDigest(version)
+	if err != nil {
+		return AgreementVersion{}, err
+	}
+	version.digest = digest
+	return version, nil
 }
 
 // VersionNumber returns the version's unique, one-based sequence number.
@@ -78,9 +85,14 @@ func (v AgreementVersion) clone() AgreementVersion {
 }
 
 // Amend appends a new version without changing any prior version.
+// Amendments are disallowed once an agreement is expired or terminated, and
+// must not carry an effective timestamp earlier than the latest version.
 func (a *Agreement) Amend(input VersionInput) (AgreementVersion, error) {
 	if !a.valid() {
 		return AgreementVersion{}, ErrInvalidAgreement
+	}
+	if a.status == StatusExpired || a.status == StatusTerminated {
+		return AgreementVersion{}, fmt.Errorf("%w: agreement is %s", ErrAmendmentNotAllowed, a.status)
 	}
 	if int64(len(a.versions)) == math.MaxInt64 {
 		return AgreementVersion{}, ErrInvalidVersion
@@ -88,6 +100,10 @@ func (a *Agreement) Amend(input VersionInput) (AgreementVersion, error) {
 	version, err := newAgreementVersion(int64(len(a.versions))+1, input)
 	if err != nil {
 		return AgreementVersion{}, err
+	}
+	latest := a.versions[len(a.versions)-1]
+	if version.effectiveAt.Before(latest.effectiveAt) {
+		return AgreementVersion{}, fmt.Errorf("%w: amendment effective time precedes previous version", ErrInvalidVersion)
 	}
 	a.versions = append(a.versions, version.clone())
 	return version.clone(), nil

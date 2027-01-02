@@ -25,6 +25,8 @@ Index of product, architecture, decision, and contributor documentation for Acco
   - [ADR index](decisions/README.md)
 - **Development (`development/`)**
   - [Local setup](development/local-setup.md)
+  - [Codebase walkthrough](development/codebase-walkthrough.md)
+  - [Glossary](development/glossary.md)
   - [Backend development](development/backend.md)
   - [Frontend development](development/frontend.md)
   - [Database and migrations](development/database-and-migrations.md)

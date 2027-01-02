@@ -11,5 +11,6 @@ ADRs capture choices and their consequences. `Accepted` means the architectural 
 5. [Transactional outbox](0005-transactional-outbox.md) — Proposed
 6. [Multi-tenant authorization](0006-multi-tenant-authorization.md) — Proposed
 7. [Evidence object storage](0007-evidence-object-storage.md) — Accepted direction; details proposed
+8. [Settlement handoff](0008-settlement-handoff.md) — Accepted direction; details proposed
 
 Template: [ADR template](template.md).

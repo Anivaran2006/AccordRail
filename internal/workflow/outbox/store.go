@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Raizeo/AccordRail/internal/audit"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -189,6 +190,10 @@ func (s *Store) Enqueue(ctx context.Context, tx pgx.Tx, event NewEvent) (string,
 // SweepExhausted moves up to limit expired processing leases whose attempts
 // have reached max_attempts into dead_letter.
 func (s *Store) SweepExhausted(ctx context.Context, leaseCutoff time.Time, limit int) (int64, error) {
+	return s.sweepExhausted(ctx, leaseCutoff, limit, nil)
+}
+
+func (s *Store) sweepExhausted(ctx context.Context, leaseCutoff time.Time, limit int, beforeCommit func() error) (int64, error) {
 	if limit <= 0 {
 		return 0, nil
 	}
@@ -201,6 +206,11 @@ func (s *Store) SweepExhausted(ctx context.Context, leaseCutoff time.Time, limit
 	count, err := sweepExhaustedTx(ctx, tx, leaseCutoff, limit)
 	if err != nil {
 		return 0, err
+	}
+	if beforeCommit != nil {
+		if err := beforeCommit(); err != nil {
+			return 0, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("commit exhausted outbox sweep: %w", err)
@@ -216,7 +226,7 @@ func sweepExhaustedTx(ctx context.Context, tx pgx.Tx, leaseCutoff time.Time, lim
 			WHERE status = 'processing'
 			  AND locked_at <= $1
 			  AND attempts >= max_attempts
-			ORDER BY locked_at ASC, created_at ASC
+			ORDER BY locked_at ASC, created_at ASC, id ASC
 			LIMIT $2
 			FOR UPDATE SKIP LOCKED
 		)
@@ -236,13 +246,30 @@ func sweepExhaustedTx(ctx context.Context, tx pgx.Tx, leaseCutoff time.Time, lim
 	return tag.RowsAffected(), nil
 }
 
+type claimStage int
+
+const (
+	claimAfterSweep claimStage = iota + 1
+	claimAfterReclaim
+	claimAfterDue
+)
+
 // ClaimBatch executes a bounded dead-letter sweep, reclaims expired processing
 // leases with remaining attempts, and fills the remaining batch capacity with
-// due pending/failed events. All lease timestamps and cutoffs use PostgreSQL's
+// due pending/failed events. It preserves concurrency across independent
+// aggregates while preventing a later event from being claimed or reclaimed
+// when an earlier nonterminal event (pending, failed, or processing, including
+// not-yet-due rows) exists by (created_at, id) within the same
+// (aggregate_type, aggregate_id, organization_id) stream using null-safe
+// organization_id matching. All lease timestamps and cutoffs use PostgreSQL's
 // transaction clock (now()) so multiple workers share a single time source.
 // The claiming transaction is committed before return so handlers never execute
 // while holding database locks.
 func (s *Store) ClaimBatch(ctx context.Context, workerID string, leaseDuration time.Duration, batchSize int) ([]Event, error) {
+	return s.claimBatch(ctx, workerID, leaseDuration, batchSize, nil)
+}
+
+func (s *Store) claimBatch(ctx context.Context, workerID string, leaseDuration time.Duration, batchSize int, hook func(claimStage) error) ([]Event, error) {
 	if strings.TrimSpace(workerID) == "" {
 		return nil, errors.New("workerID is required")
 	}
@@ -269,7 +296,7 @@ func (s *Store) ClaimBatch(ctx context.Context, workerID string, leaseDuration t
 			WHERE status = 'processing'
 			  AND locked_at <= now() - make_interval(secs => $1::double precision)
 			  AND attempts >= max_attempts
-			ORDER BY locked_at ASC, created_at ASC
+			ORDER BY locked_at ASC, created_at ASC, id ASC
 			LIMIT $2
 			FOR UPDATE SKIP LOCKED
 		)
@@ -285,18 +312,32 @@ func (s *Store) ClaimBatch(ctx context.Context, workerID string, leaseDuration t
 	if _, err := tx.Exec(ctx, sweepSQL, leaseSeconds, batchSize); err != nil {
 		return nil, fmt.Errorf("sweep exhausted outbox events: %w", err)
 	}
+	if hook != nil {
+		if err := hook(claimAfterSweep); err != nil {
+			return nil, err
+		}
+	}
 
 	// 2. Reclaim expired processing leases that still have attempts remaining.
 	const reclaimSQL = `
 		WITH candidates AS (
-			SELECT id
-			FROM outbox_events
-			WHERE status = 'processing'
-			  AND locked_at <= now() - make_interval(secs => $1::double precision)
-			  AND attempts < max_attempts
-			ORDER BY locked_at ASC, created_at ASC
+			SELECT e.id
+			FROM outbox_events AS e
+			WHERE e.status = 'processing'
+			  AND e.locked_at <= now() - make_interval(secs => $1::double precision)
+			  AND e.attempts < e.max_attempts
+			  AND NOT EXISTS (
+				SELECT 1
+				FROM outbox_events AS earlier
+				WHERE earlier.aggregate_type = e.aggregate_type
+				  AND earlier.aggregate_id = e.aggregate_id
+				  AND earlier.organization_id IS NOT DISTINCT FROM e.organization_id
+				  AND earlier.status IN ('pending', 'failed', 'processing')
+				  AND (earlier.created_at, earlier.id) < (e.created_at, e.id)
+			  )
+			ORDER BY e.locked_at ASC, e.created_at ASC, e.id ASC
 			LIMIT $2
-			FOR UPDATE SKIP LOCKED
+			FOR UPDATE OF e SKIP LOCKED
 		)
 		UPDATE outbox_events AS e
 		SET
@@ -316,20 +357,34 @@ func (s *Store) ClaimBatch(ctx context.Context, workerID string, leaseDuration t
 	if err != nil {
 		return nil, fmt.Errorf("reclaim stale outbox leases: %w", err)
 	}
+	if hook != nil {
+		if err := hook(claimAfterReclaim); err != nil {
+			return nil, err
+		}
+	}
 
 	// 3. Fill remaining batch with due pending/failed events.
 	remaining := batchSize - len(claimed)
 	if remaining > 0 {
 		const claimDueSQL = `
 			WITH candidates AS (
-				SELECT id
-				FROM outbox_events
-				WHERE status IN ('pending', 'failed')
-				  AND next_attempt_at <= now()
-				  AND attempts < max_attempts
-				ORDER BY next_attempt_at ASC, created_at ASC
+				SELECT e.id
+				FROM outbox_events AS e
+				WHERE e.status IN ('pending', 'failed')
+				  AND e.next_attempt_at <= now()
+				  AND e.attempts < e.max_attempts
+				  AND NOT EXISTS (
+					SELECT 1
+					FROM outbox_events AS earlier
+					WHERE earlier.aggregate_type = e.aggregate_type
+					  AND earlier.aggregate_id = e.aggregate_id
+					  AND earlier.organization_id IS NOT DISTINCT FROM e.organization_id
+					  AND earlier.status IN ('pending', 'failed', 'processing')
+					  AND (earlier.created_at, earlier.id) < (e.created_at, e.id)
+				  )
+				ORDER BY e.next_attempt_at ASC, e.created_at ASC, e.id ASC
 				LIMIT $1
-				FOR UPDATE SKIP LOCKED
+				FOR UPDATE OF e SKIP LOCKED
 			)
 			UPDATE outbox_events AS e
 			SET
@@ -349,6 +404,11 @@ func (s *Store) ClaimBatch(ctx context.Context, workerID string, leaseDuration t
 			return nil, fmt.Errorf("claim due outbox events: %w", err)
 		}
 		claimed = append(claimed, due...)
+		if hook != nil {
+			if err := hook(claimAfterDue); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -419,6 +479,238 @@ func (s *Store) Fail(ctx context.Context, event Event, cause error, nextAttemptA
 		return "", ErrLeaseLost
 	}
 	return nextStatus, nil
+}
+
+// ListDeadLetters returns a paginated, credential-safe diagnostic view of
+// outbox events currently in dead_letter status. Raw payload bytes are omitted.
+func (s *Store) ListDeadLetters(ctx context.Context, filter DeadLetterFilter) (DeadLetterPage, error) {
+	if s.pool == nil {
+		return DeadLetterPage{}, fmt.Errorf("%w: pool is required", ErrInvalidReplayRequest)
+	}
+	limit, offset, err := validateDeadLetterFilter(filter)
+	if err != nil {
+		return DeadLetterPage{}, err
+	}
+
+	var where strings.Builder
+	where.WriteString("WHERE status = 'dead_letter'")
+	var args []any
+
+	if filter.OrganizationID != nil {
+		args = append(args, *filter.OrganizationID)
+		fmt.Fprintf(&where, " AND organization_id = $%d", len(args))
+	}
+	if strings.TrimSpace(filter.EventType) != "" {
+		args = append(args, filter.EventType)
+		fmt.Fprintf(&where, " AND event_type = $%d", len(args))
+	}
+	if strings.TrimSpace(filter.AggregateType) != "" {
+		args = append(args, filter.AggregateType)
+		fmt.Fprintf(&where, " AND aggregate_type = $%d", len(args))
+	}
+
+	querySQL := fmt.Sprintf(`
+		SELECT
+			id,
+			organization_id,
+			event_type,
+			aggregate_type,
+			aggregate_id,
+			idempotency_key,
+			status,
+			attempts,
+			max_attempts,
+			last_error,
+			octet_length(payload::text) AS payload_size_bytes,
+			created_at,
+			next_attempt_at
+		FROM outbox_events
+		%s
+		ORDER BY created_at DESC, id DESC
+		LIMIT $%d OFFSET $%d
+	`, where.String(), len(args)+1, len(args)+2)
+	args = append(args, limit+1, offset)
+
+	rows, err := s.pool.Query(ctx, querySQL, args...)
+	if err != nil {
+		return DeadLetterPage{}, fmt.Errorf("list dead-letter outbox events: %w", err)
+	}
+	defer rows.Close()
+
+	var records []DeadLetterRecord
+	for rows.Next() {
+		var rec DeadLetterRecord
+		var rawLastErr *string
+		if err := rows.Scan(
+			&rec.ID,
+			&rec.OrganizationID,
+			&rec.EventType,
+			&rec.AggregateType,
+			&rec.AggregateID,
+			&rec.IdempotencyKey,
+			&rec.Status,
+			&rec.Attempts,
+			&rec.MaxAttempts,
+			&rawLastErr,
+			&rec.PayloadSizeBytes,
+			&rec.CreatedAt,
+			&rec.NextAttemptAt,
+		); err != nil {
+			return DeadLetterPage{}, fmt.Errorf("scan dead-letter outbox event: %w", err)
+		}
+		rec.LastError = sanitizeDiagnosticError(rawLastErr)
+		rec.CreatedAt = rec.CreatedAt.UTC()
+		rec.NextAttemptAt = rec.NextAttemptAt.UTC()
+		records = append(records, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return DeadLetterPage{}, fmt.Errorf("iterate dead-letter outbox events: %w", err)
+	}
+
+	hasMore := len(records) > limit
+	if hasMore {
+		records = records[:limit]
+	}
+	return DeadLetterPage{
+		Records: records,
+		HasMore: hasMore,
+	}, nil
+}
+
+// ReplayDeadLetter transitions a dead-letter outbox event back to pending for a
+// fresh attempt while preserving its ID, payload, and idempotency_key, and
+// atomically records an audit event with the operator identity and reason.
+//
+// Concurrent replay calls serialize on FOR UPDATE; the second caller observes
+// the updated non-dead-letter status and receives ErrNotDeadLetter.
+func (s *Store) ReplayDeadLetter(ctx context.Context, req ReplayRequest) (Event, error) {
+	if s.pool == nil {
+		return Event{}, fmt.Errorf("%w: pool is required", ErrInvalidReplayRequest)
+	}
+	if err := validateReplayRequest(req); err != nil {
+		return Event{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Event{}, fmt.Errorf("begin outbox dead-letter replay: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	const lockSQL = `
+		SELECT
+			id, organization_id, event_type, aggregate_type, aggregate_id,
+			idempotency_key, payload, status, attempts, max_attempts,
+			next_attempt_at, locked_at, locked_by, last_error, created_at, processed_at
+		FROM outbox_events
+		WHERE id = $1
+		FOR UPDATE
+	`
+	var existing Event
+	err = tx.QueryRow(ctx, lockSQL, req.EventID).Scan(
+		&existing.ID,
+		&existing.OrganizationID,
+		&existing.EventType,
+		&existing.AggregateType,
+		&existing.AggregateID,
+		&existing.IdempotencyKey,
+		&existing.Payload,
+		&existing.Status,
+		&existing.Attempts,
+		&existing.MaxAttempts,
+		&existing.NextAttemptAt,
+		&existing.LockedAt,
+		&existing.LockedBy,
+		&existing.LastError,
+		&existing.CreatedAt,
+		&existing.ProcessedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Event{}, fmt.Errorf("%w: %s", ErrNotFound, req.EventID)
+	}
+	if err != nil {
+		return Event{}, fmt.Errorf("lock outbox event %s for replay: %w", req.EventID, err)
+	}
+	if existing.Status != StatusDeadLetter {
+		return Event{}, fmt.Errorf("%w: event %s has status %q", ErrNotDeadLetter, existing.ID, existing.Status)
+	}
+
+	const replaySQL = `
+		UPDATE outbox_events
+		SET
+			status = 'pending',
+			attempts = 0,
+			next_attempt_at = now(),
+			locked_at = NULL,
+			locked_by = NULL,
+			last_error = NULL,
+			processed_at = NULL
+		WHERE id = $1
+		  AND status = 'dead_letter'
+		RETURNING
+			id, organization_id, event_type, aggregate_type, aggregate_id,
+			idempotency_key, payload, status, attempts, max_attempts,
+			next_attempt_at, locked_at, locked_by, last_error, created_at, processed_at
+	`
+	var updated Event
+	err = tx.QueryRow(ctx, replaySQL, req.EventID).Scan(
+		&updated.ID,
+		&updated.OrganizationID,
+		&updated.EventType,
+		&updated.AggregateType,
+		&updated.AggregateID,
+		&updated.IdempotencyKey,
+		&updated.Payload,
+		&updated.Status,
+		&updated.Attempts,
+		&updated.MaxAttempts,
+		&updated.NextAttemptAt,
+		&updated.LockedAt,
+		&updated.LockedBy,
+		&updated.LastError,
+		&updated.CreatedAt,
+		&updated.ProcessedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Event{}, fmt.Errorf("%w: event %s is no longer in dead_letter status", ErrNotDeadLetter, req.EventID)
+	}
+	if err != nil {
+		return Event{}, fmt.Errorf("replay outbox event %s: %w", req.EventID, err)
+	}
+
+	orgID := "platform"
+	if updated.OrganizationID != nil && strings.TrimSpace(*updated.OrganizationID) != "" {
+		orgID = *updated.OrganizationID
+	}
+	auditEv, err := audit.NewEvent(
+		newAuditEventID(updated.ID),
+		orgID,
+		req.OperatorID,
+		"outbox.dead_letter.replayed",
+		"outbox_event",
+		updated.ID,
+		time.Now().UTC(),
+		map[string]any{
+			"reason":            strings.TrimSpace(req.Reason),
+			"previous_attempts": existing.Attempts,
+			"max_attempts":      existing.MaxAttempts,
+			"event_type":        existing.EventType,
+			"aggregate_type":    existing.AggregateType,
+			"aggregate_id":      existing.AggregateID,
+			"idempotency_key":   existing.IdempotencyKey,
+		},
+	)
+	if err != nil {
+		return Event{}, fmt.Errorf("%w: %v", ErrInvalidReplayRequest, err)
+	}
+	if _, err := audit.NewStore(s.pool).Append(ctx, tx, auditEv); err != nil {
+		return Event{}, fmt.Errorf("record audit event for outbox replay %s: %w", updated.ID, err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return Event{}, fmt.Errorf("commit outbox dead-letter replay %s: %w", updated.ID, err)
+	}
+	return updated, nil
 }
 
 func scanEvents(rows pgx.Rows, err error) ([]Event, error) {

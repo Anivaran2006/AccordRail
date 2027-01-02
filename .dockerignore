@@ -4,8 +4,36 @@
 .env
 .env.*
 !.env.example
+
+# Go build artifacts and local development files
+bin
+tmp
+*.test
+*.out
+*.log
+*.pem
+*.key
+*.db
+*.sqlite*
+*.sql.bak
+
+# Frontend, tooling, and local orchestration files not used by the Go image
+apps/
+tools/
+scripts/
+compose.yaml
+Makefile
+
+# Documentation and repository metadata
+docs/
+*.md
+LICENSE
+Dockerfile
+.dockerignore
+
+# Editor and dependency caches
 node_modules
 .next
 coverage*
-*.log
-docs
+.vscode
+.idea
