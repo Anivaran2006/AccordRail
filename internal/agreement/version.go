@@ -19,6 +19,7 @@ type AgreementVersion struct {
 	effectiveAt time.Time
 	expiresAt   time.Time
 	terms       Terms
+	digest      VersionDigest
 }
 
 func newAgreementVersion(number int64, input VersionInput) (AgreementVersion, error) {
@@ -36,12 +37,18 @@ func newAgreementVersion(number int64, input VersionInput) (AgreementVersion, er
 			return AgreementVersion{}, fmt.Errorf("%w: expiration precedes effective time", ErrInvalidVersion)
 		}
 	}
-	return AgreementVersion{
+	version := AgreementVersion{
 		number:      number,
 		effectiveAt: effectiveAt,
 		expiresAt:   expiresAt,
 		terms:       input.Terms.clone(),
-	}, nil
+	}
+	digest, err := computeVersionDigest(version)
+	if err != nil {
+		return AgreementVersion{}, err
+	}
+	version.digest = digest
+	return version, nil
 }
 
 // VersionNumber returns the version's unique, one-based sequence number.

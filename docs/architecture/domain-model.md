@@ -207,6 +207,7 @@ The initial agreement domain implementation enforces these invariants:
 - Effective, expiration, and delivery-deadline timestamps are normalized to UTC.
 - Each line item carries a trimmed, non-empty stable `lineID` (unique within a `Terms` snapshot) and `unit` of measure so amendments and downstream reconciliation can trace lines reliably.
 - Amendments are rejected once an agreement is `EXPIRED` or `TERMINATED`, and an amendment's `effectiveAt` must not precede the previous version's `effectiveAt`.
+- Each created version carries a versioned canonical SHA-256 content digest (`accordrail-agreement-version-v1`) covering its snapshot fields (including `lineID` and `unit`) for tamper detection. This digest verifies integrity only and is not a digital signature or proof of non-repudiation.
 
 ## 5. Commercial Transaction Domain
 
