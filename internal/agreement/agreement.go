@@ -13,6 +13,12 @@ var (
 	ErrInvalidParties = errors.New("invalid agreement parties")
 	// ErrInvalidTransition indicates a status change that is not in the lifecycle.
 	ErrInvalidTransition = errors.New("invalid agreement status transition")
+	// ErrInvalidStatus indicates a status value outside the documented agreement lifecycle.
+	ErrInvalidStatus = errors.New("invalid agreement status")
+	// ErrTerminalStatus indicates an attempted transition out of a terminal status (expired or terminated).
+	ErrTerminalStatus = errors.New("agreement is in a terminal status")
+	// ErrSameStatus indicates a repeated transition to the agreement's current status.
+	ErrSameStatus = errors.New("agreement is already in target status")
 	// ErrInvalidVersion indicates invalid version terms, dates, or numbering.
 	ErrInvalidVersion = errors.New("invalid agreement version")
 	// ErrAmendmentNotAllowed indicates an agreement lifecycle state that forbids amendments.
@@ -102,6 +108,9 @@ func Rehydrate(
 		if err != nil {
 			return nil, err
 		}
+		if i > 0 && version.effectiveAt.Before(versions[i-1].effectiveAt) {
+			return nil, fmt.Errorf("%w: version %d effective time precedes previous version", ErrInvalidVersion, version.number)
+		}
 		versions[i] = version
 	}
 	return &Agreement{
@@ -145,10 +154,84 @@ func (a *Agreement) Status() AgreementStatus {
 	return a.status
 }
 
-// TransitionTo applies only the lifecycle transitions defined by the domain.
+// IsValid reports whether s is one of the documented agreement lifecycle states.
+func (s AgreementStatus) IsValid() bool {
+	return validStatus(s)
+}
+
+// IsTerminal reports whether s is a terminal lifecycle state that forbids all
+// further status transitions and amendments.
+func (s AgreementStatus) IsTerminal() bool {
+	return s == StatusExpired || s == StatusTerminated
+}
+
+// CanTransitionTo reports whether transitioning from the agreement's current
+// state to next is permitted by the documented lifecycle matrix.
+func (a *Agreement) CanTransitionTo(next AgreementStatus) bool {
+	return a != nil && a.valid() && validTransition(a.status, next)
+}
+
+// AllowedTransitions returns a fresh slice of statuses reachable from the
+// agreement's current state, or nil if the agreement is nil, invalid, or in a
+// terminal state.
+func (a *Agreement) AllowedTransitions() []AgreementStatus {
+	if a == nil || !a.valid() {
+		return nil
+	}
+	switch a.status {
+	case StatusDraft:
+		return []AgreementStatus{StatusProposed}
+	case StatusProposed:
+		return []AgreementStatus{StatusActive}
+	case StatusActive:
+		return []AgreementStatus{StatusExpired, StatusTerminated}
+	default:
+		return nil
+	}
+}
+
+// TransitionTo applies only the lifecycle transitions documented in
+// docs/architecture/domain-model.md.
+//
+// Guard precedence: invalid/nil aggregate -> unknown/empty target status ->
+// terminal source status -> repeated same status -> unlisted pair.
+//
+// Documented state-transition table:
+//
+//	| From              | To                   | Allowed | Error when rejected                       |
+//	|-------------------|----------------------|---------|-------------------------------------------|
+//	| draft             | proposed             | yes     | -                                         |
+//	| proposed          | active               | yes     | -                                         |
+//	| active            | expired, terminated  | yes     | -                                         |
+//	| any valid         | unknown/empty status | no      | ErrInvalidTransition + ErrInvalidStatus   |
+//	| expired           | any valid            | no      | ErrInvalidTransition + ErrTerminalStatus  |
+//	| terminated        | any valid            | no      | ErrInvalidTransition + ErrTerminalStatus  |
+//	| draft/prop/active | same status          | no      | ErrInvalidTransition + ErrSameStatus      |
+//	| any valid         | other unlisted pair  | no      | ErrInvalidTransition                      |
+//
+// Undocumented transitions (for example draft->terminated, proposed->draft,
+// proposed->terminated, or clock-gated expiry) are intentionally rejected.
+//
+// Repeated transitions (status -> same status) are deterministically rejected:
+// non-terminal states wrap ErrSameStatus, and terminal states (expired,
+// terminated) take precedence and wrap ErrTerminalStatus (both wrap
+// ErrInvalidTransition).
+//
+// All validations run before mutating the agreement status: a failed transition
+// leaves Agreement completely unchanged, and neither failed nor successful
+// transitions ever alter any AgreementVersion identity or commercial terms.
 func (a *Agreement) TransitionTo(next AgreementStatus) error {
 	if a == nil || !a.valid() {
 		return ErrInvalidAgreement
+	}
+	if !validStatus(next) {
+		return fmt.Errorf("%w: %w: %s to %q", ErrInvalidTransition, ErrInvalidStatus, a.status, next)
+	}
+	if a.status.IsTerminal() {
+		return fmt.Errorf("%w: %w: %s to %s", ErrInvalidTransition, ErrTerminalStatus, a.status, next)
+	}
+	if a.status == next {
+		return fmt.Errorf("%w: %w: %s", ErrInvalidTransition, ErrSameStatus, a.status)
 	}
 	if !validTransition(a.status, next) {
 		return fmt.Errorf("%w: %s to %s", ErrInvalidTransition, a.status, next)
@@ -178,6 +261,9 @@ func (a *Agreement) valid() bool {
 	}
 	for i, version := range a.versions {
 		if version.number != int64(i+1) || !version.valid() {
+			return false
+		}
+		if i > 0 && version.effectiveAt.Before(a.versions[i-1].effectiveAt) {
 			return false
 		}
 	}
