@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // The redactor must cover the credential shapes AccordRail itself emits:
@@ -218,5 +219,48 @@ func TestSanitizeIsIdempotent(t *testing.T) {
 	once := Sanitize(raw, 0)
 	if twice := Sanitize(once, 0); twice != once {
 		t.Fatalf("Sanitize is not idempotent:\n once: %q\ntwice: %q", once, twice)
+	}
+}
+
+func TestSanitizeRespectsMaxLenAfterRedaction(t *testing.T) {
+	raw := strings.Repeat("é", 300) + " password=supersecret " + strings.Repeat("z", 300)
+
+	for _, maxLen := range []int{1, 2, 3, 4, 40, 512, 1024} {
+		got := Sanitize(raw, maxLen)
+		if len(got) > maxLen {
+			t.Fatalf("maxLen %d: output is %d bytes (%q)", maxLen, len(got), got)
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("maxLen %d: output is not valid UTF-8: %q", maxLen, got)
+		}
+		if strings.Contains(got, "supersecret") {
+			t.Fatalf("maxLen %d: secret survived: %q", maxLen, got)
+		}
+		if strings.HasSuffix(got, "[") || strings.HasSuffix(got, "[REDA") || strings.HasSuffix(got, "[REDACTE") {
+			t.Fatalf("maxLen %d: truncated inside the redaction marker: %q", maxLen, got)
+		}
+	}
+}
+
+func TestSanitizeKeepsMarkerWholeAtTheBoundary(t *testing.T) {
+	// Sweep the limit across the whole line so some cut is guaranteed to land
+	// inside the replacement marker.
+	raw := strings.Repeat("a", 495) + " password=secret"
+	for maxLen := 4; maxLen <= len(Sanitize(raw, 0)); maxLen++ {
+		got := Sanitize(raw, maxLen)
+		if len(got) > maxLen {
+			t.Fatalf("maxLen %d: output is %d bytes", maxLen, len(got))
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("maxLen %d: invalid UTF-8 %q", maxLen, got)
+		}
+		// The truncation appends an ellipsis, so a half marker can sit just
+		// before it as well as at the very end.
+		body := strings.TrimSuffix(got, "...")
+		for cut := 1; cut < len(Redacted); cut++ {
+			if strings.HasSuffix(got, Redacted[:cut]) || strings.HasSuffix(body, Redacted[:cut]) {
+				t.Fatalf("maxLen %d: output ends in the partial marker %q: %q", maxLen, Redacted[:cut], got)
+			}
+		}
 	}
 }
