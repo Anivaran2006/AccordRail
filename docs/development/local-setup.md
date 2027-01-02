@@ -72,7 +72,8 @@ Runtime expectations:
 - **Non-root:** Images run as `nonroot:nonroot` (UID/GID `65532`).
 - **TLS:** Distroless includes system CA certificates for outbound TLS.
 - **Read-only root filesystem:** All three Go binaries run cleanly with `--read-only` (no local scratch files are required). If a future processor needs temporary files, mount `--tmpfs /tmp` explicitly.
-- **No `.env` loading:** Pass required environment variables (`DATABASE_URL`, optional `HTTP_ADDR`, `LOG_LEVEL`, `ACCORDRAIL_ENV`) explicitly; `.env` files are excluded from the build context via `.dockerignore`.
+- **No `.env` loading:** Pass required environment variables (`DATABASE_URL`, optional `HTTP_ADDR`, `LOG_LEVEL`, `ACCORDRAIL_ENV`, `DB_*`, `WORKER_*`) explicitly; `.env` files are excluded from the build context via `.dockerignore`.
+- **Optional runtime tuning:** `.env.example` documents optional PostgreSQL pool/timeout (`DB_MAX_CONNS`, `DB_MIN_CONNS`, `DB_MAX_CONN_LIFETIME`, `DB_MAX_CONN_IDLE_TIME`, `DB_CONNECT_TIMEOUT`, `DB_STATEMENT_TIMEOUT`, `DB_LOCK_TIMEOUT`, `DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT`) and outbox worker (`WORKER_ID`, `WORKER_BATCH_SIZE`, `WORKER_MAX_CONCURRENCY`, `WORKER_POLL_INTERVAL`, `WORKER_LEASE_DURATION`, `WORKER_HANDLER_TIMEOUT`, `WORKER_SHUTDOWN_GRACE`, `WORKER_RETRY_BASE_DELAY`, `WORKER_RETRY_MAX_DELAY`) variables. Leaving them unset preserves existing defaults. Explicit timeout parameters inside `DATABASE_URL` take precedence over `DB_*` runtime timeout settings.
 - **Keep local dev unchanged:** Continue using `make dev` for hot-loop local development.
 
 ## Malware scanning (local default)
