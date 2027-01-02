@@ -152,6 +152,12 @@ func redactKeyValues(msg string) string {
 		if valueEnd == valueStart {
 			continue
 		}
+		// The auth-scheme pass already redacted the credential, leaving the
+		// scheme word as the value. Redacting that word too would print two
+		// markers for one credential.
+		if isAuthSchemeWord(msg[valueStart:valueEnd]) {
+			continue
+		}
 
 		if !started {
 			out.Grow(len(msg))
@@ -201,8 +207,11 @@ func scanValueEnd(msg string, start int, wholeValue bool) int {
 		if idx := strings.IndexByte(msg[start:limit], closer); idx >= 0 {
 			return start + idx + 1
 		}
-		end := start
-		for end < limit && !isSpaceByte(msg[end]) {
+		// No closer in the window: the value is a single token, so run to the
+		// next whitespace. Each redaction consumes that token, so the total work
+		// stays linear even when no bracket is ever closed.
+		end := limit
+		for end < len(msg) && !isSpaceByte(msg[end]) {
 			end++
 		}
 		return end
@@ -399,6 +408,15 @@ func hasPrefixFold(key, prefix string) bool {
 		}
 	}
 	return true
+}
+
+// isAuthSchemeWord reports whether value is a bare auth scheme word.
+func isAuthSchemeWord(value string) bool {
+	switch strings.ToLower(strings.Trim(value, `"'`)) {
+	case "bearer", "basic", "digest", "negotiate", "ntlm":
+		return true
+	}
+	return false
 }
 
 func isSpaceByte(c byte) bool {

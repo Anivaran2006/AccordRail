@@ -369,3 +369,32 @@ func TestSanitizeKeepsStatusCodesAfterPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeRedactsLongBracketedSignatureValues(t *testing.T) {
+	for _, n := range []int{200, 255, 256, 257, 300, 1000} {
+		raw := "map[X-Accordrail-Signature-V1:[t=1,v1=" + strings.Repeat("a", n) + "]] tail"
+		got := Sanitize(raw, 0)
+		if strings.Contains(got, strings.Repeat("a", 8)) {
+			t.Fatalf("n=%d leaked part of the value: %q", n, got)
+		}
+		if !strings.HasSuffix(got, "tail") {
+			t.Fatalf("n=%d ate the text after the value: %q", n, got)
+		}
+	}
+}
+
+func TestSanitizePrintsOneMarkerForAuthorization(t *testing.T) {
+	for _, in := range []string{
+		`Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig`,
+		`Authorization: Basic dXNlcjpwYXNz`,
+		`authorization: bearer abc.def`,
+	} {
+		got := Sanitize(in, 0)
+		if strings.Count(got, Redacted) != 1 {
+			t.Errorf("%q produced %d markers: %q", in, strings.Count(got, Redacted), got)
+		}
+		if strings.Contains(got, "eyJhbGciOiJIUzI1NiJ9") || strings.Contains(got, "dXNlcjpwYXNz") {
+			t.Errorf("%q leaked the credential: %q", in, got)
+		}
+	}
+}
