@@ -170,7 +170,7 @@ func TestSubmitIdempotencyConflict(t *testing.T) {
 
 	// Different currency -> conflict.
 	diffCur := sub
-	diffCur.Input.ContractUnitPrice.Currency = "EUR"
+	diffCur.Input.ContractUnitPrice = testAmount(diffCur.Input.ContractUnitPrice.Amount(), "EUR")
 	if _, _, err := store.Submit(ctx, diffCur); !errors.Is(err, ErrIdempotencyConflict) {
 		t.Fatalf("different currency error = %v, want ErrIdempotencyConflict", err)
 	}

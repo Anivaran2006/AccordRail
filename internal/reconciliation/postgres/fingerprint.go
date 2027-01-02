@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Raizeo/AccordRail/internal/platform/money"
 	"github.com/Raizeo/AccordRail/internal/reconciliation"
 )
 
@@ -109,6 +110,12 @@ type canonicalFingerprintPayload struct {
 	InvoicedTotal      reconciliation.Money `json:"invoiced_total"`
 }
 
+// Preserve the original integer minor_units representation in stored
+// fingerprints even though the shared money type marshals decimal strings.
+func fingerprintAmount(m money.Money) reconciliation.Money {
+	return reconciliation.Money{MinorUnits: m.Amount(), Currency: m.Currency().Code()}
+}
+
 // FingerprintSubmission computes a deterministic lowercase-hex SHA-256 digest
 // over the normalized organization scope, operation, rule-set version, and
 // reconciliation input snapshot.
@@ -138,14 +145,14 @@ func FingerprintSubmission(sub Submission) (string, error) {
 		EvaluatedAt:        in.EvaluatedAt.UTC().Round(0).Format(time.RFC3339Nano),
 		Unit:               in.Unit,
 		ContractedQuantity: in.ContractedQuantity,
-		ContractUnitPrice:  in.ContractUnitPrice,
+		ContractUnitPrice:  fingerprintAmount(in.ContractUnitPrice),
 		DeliveredQuantity:  in.DeliveredQuantity,
 		AcceptedQuantity:   in.AcceptedQuantity,
 		InvoicedQuantity:   in.InvoicedQuantity,
-		InvoicedUnitPrice:  in.InvoicedUnitPrice,
-		InvoicedSubtotal:   in.InvoicedSubtotal,
-		InvoicedTax:        in.InvoicedTax,
-		InvoicedTotal:      in.InvoicedTotal,
+		InvoicedUnitPrice:  fingerprintAmount(in.InvoicedUnitPrice),
+		InvoicedSubtotal:   fingerprintAmount(in.InvoicedSubtotal),
+		InvoicedTax:        fingerprintAmount(in.InvoicedTax),
+		InvoicedTotal:      fingerprintAmount(in.InvoicedTotal),
 	}
 
 	encoded, err := json.Marshal(payload)

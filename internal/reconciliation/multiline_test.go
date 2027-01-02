@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+func lineUSD(amount int64) Money { return Money{MinorUnits: amount, Currency: "USD"} }
+
 func multiLineExactMatch() MultiLineInput {
 	return MultiLineInput{
 		TransactionID:      "txn-ml-1",
@@ -17,8 +19,8 @@ func multiLineExactMatch() MultiLineInput {
 		RuleSetVersion:     RuleSetV2,
 		EvaluatedAt:        evaluatedAt,
 		Lines: []LineTerm{
-			{LineID: "L1", Unit: "unit", ContractedQuantity: 100, ContractUnitPrice: usd(500)},
-			{LineID: "L2", Unit: "kg", ContractedQuantity: 50, ContractUnitPrice: usd(1000)},
+			{LineID: "L1", Unit: "unit", ContractedQuantity: 100, ContractUnitPrice: lineUSD(500)},
+			{LineID: "L2", Unit: "kg", ContractedQuantity: 50, ContractUnitPrice: lineUSD(1000)},
 		},
 		Deliveries: []DeliveryRecord{
 			{DocumentID: "del-1", LineID: "L1", Unit: "unit", Quantity: 40},
@@ -33,21 +35,21 @@ func multiLineExactMatch() MultiLineInput {
 			{
 				DocumentID: "inv-1",
 				Lines: []InvoiceLine{
-					{LineID: "L1", Unit: "unit", Quantity: 40, UnitPrice: usd(500)},
-					{LineID: "L2", Unit: "kg", Quantity: 50, UnitPrice: usd(1000)},
+					{LineID: "L1", Unit: "unit", Quantity: 40, UnitPrice: lineUSD(500)},
+					{LineID: "L2", Unit: "kg", Quantity: 50, UnitPrice: lineUSD(1000)},
 				},
-				Subtotal: usd(70_000),
-				Tax:      usd(7_000),
-				Total:    usd(77_000),
+				Subtotal: lineUSD(70_000),
+				Tax:      lineUSD(7_000),
+				Total:    lineUSD(77_000),
 			},
 			{
 				DocumentID: "inv-2",
 				Lines: []InvoiceLine{
-					{LineID: "L1", Unit: "unit", Quantity: 60, UnitPrice: usd(500)},
+					{LineID: "L1", Unit: "unit", Quantity: 60, UnitPrice: lineUSD(500)},
 				},
-				Subtotal: usd(30_000),
-				Tax:      usd(3_000),
-				Total:    usd(33_000),
+				Subtotal: lineUSD(30_000),
+				Tax:      lineUSD(3_000),
+				Total:    lineUSD(33_000),
 			},
 		},
 	}
@@ -81,7 +83,7 @@ func TestReconcileMultiLine(t *testing.T) {
 					RuleSetVersion:     RuleSetV2,
 					EvaluatedAt:        evaluatedAt,
 					Lines: []LineTerm{
-						{LineID: "L1", Unit: "components", ContractedQuantity: 10_000, ContractUnitPrice: usd(250)},
+						{LineID: "L1", Unit: "components", ContractedQuantity: 10_000, ContractUnitPrice: lineUSD(250)},
 					},
 					Deliveries: []DeliveryRecord{
 						{DocumentID: "del-1", LineID: "L1", Unit: "components", Quantity: 10_000},
@@ -92,10 +94,10 @@ func TestReconcileMultiLine(t *testing.T) {
 					Invoices: []InvoiceDocument{
 						{
 							DocumentID: "inv-1",
-							Lines:      []InvoiceLine{{LineID: "L1", Unit: "components", Quantity: 10_000, UnitPrice: usd(250)}},
-							Subtotal:   usd(2_500_000),
-							Tax:        usd(250_000),
-							Total:      usd(2_750_000),
+							Lines:      []InvoiceLine{{LineID: "L1", Unit: "components", Quantity: 10_000, UnitPrice: lineUSD(250)}},
+							Subtotal:   lineUSD(2_500_000),
+							Tax:        lineUSD(250_000),
+							Total:      lineUSD(2_750_000),
 						},
 					},
 				}
@@ -110,9 +112,9 @@ func TestReconcileMultiLine(t *testing.T) {
 				in.Deliveries[1].Quantity = 40 // L1 delivered = 80 of 100
 				in.Acceptances[0].Quantity = 80
 				in.Invoices[1].Lines[0].Quantity = 40
-				in.Invoices[1].Subtotal = usd(20_000)
-				in.Invoices[1].Tax = usd(2_000)
-				in.Invoices[1].Total = usd(22_000)
+				in.Invoices[1].Subtotal = lineUSD(20_000)
+				in.Invoices[1].Tax = lineUSD(2_000)
+				in.Invoices[1].Total = lineUSD(22_000)
 				return in
 			},
 			status: StatusPartiallyReconciled,
@@ -125,9 +127,9 @@ func TestReconcileMultiLine(t *testing.T) {
 			build: func() MultiLineInput {
 				in := multiLineExactMatch()
 				in.Invoices[1].Lines[0].Quantity = 65 // 40 + 65 = 105 vs 100 accepted
-				in.Invoices[1].Subtotal = usd(32_500)
-				in.Invoices[1].Tax = usd(3_250)
-				in.Invoices[1].Total = usd(35_750)
+				in.Invoices[1].Subtotal = lineUSD(32_500)
+				in.Invoices[1].Tax = lineUSD(3_250)
+				in.Invoices[1].Total = lineUSD(35_750)
 				return in
 			},
 			status: StatusDiscrepancyDetected,
@@ -170,10 +172,10 @@ func TestReconcileMultiLine(t *testing.T) {
 			build: func() MultiLineInput {
 				in := multiLineExactMatch()
 				in.Invoices[1].Lines = append(in.Invoices[1].Lines, InvoiceLine{
-					LineID: "L99", Unit: "unit", Quantity: 5, UnitPrice: usd(100),
+					LineID: "L99", Unit: "unit", Quantity: 5, UnitPrice: lineUSD(100),
 				})
-				in.Invoices[1].Subtotal = usd(30_500)
-				in.Invoices[1].Total = usd(33_500)
+				in.Invoices[1].Subtotal = lineUSD(30_500)
+				in.Invoices[1].Total = lineUSD(33_500)
 				return in
 			},
 			status: StatusDiscrepancyDetected,
@@ -185,8 +187,8 @@ func TestReconcileMultiLine(t *testing.T) {
 			name: "document-level subtotal and total mismatch",
 			build: func() MultiLineInput {
 				in := multiLineExactMatch()
-				in.Invoices[0].Subtotal = usd(70_001)
-				in.Invoices[0].Total = usd(77_002)
+				in.Invoices[0].Subtotal = lineUSD(70_001)
+				in.Invoices[0].Total = lineUSD(77_002)
 				return in
 			},
 			status: StatusDiscrepancyDetected,
@@ -199,10 +201,10 @@ func TestReconcileMultiLine(t *testing.T) {
 			name: "unit price mismatch on one split invoice",
 			build: func() MultiLineInput {
 				in := multiLineExactMatch()
-				in.Invoices[1].Lines[0].UnitPrice = usd(520)
-				in.Invoices[1].Subtotal = usd(31_200)
-				in.Invoices[1].Tax = usd(3_120)
-				in.Invoices[1].Total = usd(34_320)
+				in.Invoices[1].Lines[0].UnitPrice = lineUSD(520)
+				in.Invoices[1].Subtotal = lineUSD(31_200)
+				in.Invoices[1].Tax = lineUSD(3_120)
+				in.Invoices[1].Total = lineUSD(34_320)
 				return in
 			},
 			status: StatusDiscrepancyDetected,
@@ -287,11 +289,11 @@ func TestReconcileMultiLineRejects(t *testing.T) {
 		}, ErrOverflow},
 		{"invoice line product overflows int64", func(in *MultiLineInput) {
 			in.Invoices[0].Lines[0].Quantity = math.MaxInt64
-			in.Invoices[0].Lines[0].UnitPrice = usd(2)
+			in.Invoices[0].Lines[0].UnitPrice = lineUSD(2)
 		}, ErrOverflow},
 		{"invoice subtotal plus tax overflows int64", func(in *MultiLineInput) {
-			in.Invoices[0].Subtotal = usd(math.MaxInt64)
-			in.Invoices[0].Tax = usd(1)
+			in.Invoices[0].Subtotal = lineUSD(math.MaxInt64)
+			in.Invoices[0].Tax = lineUSD(1)
 		}, ErrOverflow},
 	}
 
@@ -314,10 +316,10 @@ func TestReconcileMultiLinePermutationInvariance(t *testing.T) {
 	base := multiLineExactMatch()
 	base.Deliveries[1].Quantity = 50 // L1 delivery shortfall (-10)
 	base.Deliveries[1].Unit = "box"  // plus unit mismatch on del-2
-	base.Invoices[0].Lines[0].UnitPrice = usd(510)
-	base.Invoices[0].Subtotal = usd(70_001)
+	base.Invoices[0].Lines[0].UnitPrice = lineUSD(510)
+	base.Invoices[0].Subtotal = lineUSD(70_001)
 	base.Invoices[1].Lines = append(base.Invoices[1].Lines, InvoiceLine{
-		LineID: "L99", Unit: "unit", Quantity: 1, UnitPrice: usd(100),
+		LineID: "L99", Unit: "unit", Quantity: 1, UnitPrice: lineUSD(100),
 	})
 
 	runBase, err := ReconcileMultiLine(base)
@@ -336,10 +338,10 @@ func TestReconcileMultiLinePermutationInvariance(t *testing.T) {
 	perm := multiLineExactMatch()
 	perm.Deliveries[1].Quantity = 50
 	perm.Deliveries[1].Unit = "box"
-	perm.Invoices[0].Lines[0].UnitPrice = usd(510)
-	perm.Invoices[0].Subtotal = usd(70_001)
+	perm.Invoices[0].Lines[0].UnitPrice = lineUSD(510)
+	perm.Invoices[0].Subtotal = lineUSD(70_001)
 	perm.Invoices[1].Lines = append(perm.Invoices[1].Lines, InvoiceLine{
-		LineID: "L99", Unit: "unit", Quantity: 1, UnitPrice: usd(100),
+		LineID: "L99", Unit: "unit", Quantity: 1, UnitPrice: lineUSD(100),
 	})
 
 	perm.Lines = []LineTerm{perm.Lines[1], perm.Lines[0]}
