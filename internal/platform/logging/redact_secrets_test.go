@@ -112,7 +112,9 @@ func TestSanitizeRedactsAWSSigV4AuthorizationHeader(t *testing.T) {
 			t.Fatalf("Sanitize left %q in %q", secret, got)
 		}
 	}
-	for _, keep := range []string{"AWS4-HMAC-SHA256", "SignedHeaders=host;x-amz-date"} {
+	// The scheme name after "Authorization:" is redacted too; what must survive
+	// is the diagnostic structure around the two credentials.
+	for _, keep := range []string{"SignedHeaders=host;x-amz-date"} {
 		if !strings.Contains(got, keep) {
 			t.Fatalf("Sanitize removed %q from %q", keep, got)
 		}
@@ -261,6 +263,71 @@ func TestSanitizeKeepsMarkerWholeAtTheBoundary(t *testing.T) {
 			if strings.HasSuffix(got, Redacted[:cut]) || strings.HasSuffix(body, Redacted[:cut]) {
 				t.Fatalf("maxLen %d: output ends in the partial marker %q: %q", maxLen, Redacted[:cut], got)
 			}
+		}
+	}
+}
+
+func TestSanitizeRedactsUnderscorePrefixedKeys(t *testing.T) {
+	tests := map[string]string{
+		"webhook_secret=whsec_123":            "whsec_123",
+		`{"hmac_secret":"hmac_456"}`:          "hmac_456",
+		"stripe_webhook_secret=stripe_789":    "stripe_789",
+		"aws_secret_access_key=AKIAIOSFODNN7": "AKIAIOSFODNN7",
+		"security_token=segtok":               "segtok",
+		"my_app_token=apptok":                 "apptok",
+		"my_refresh_token=reftok":             "reftok",
+		"app_client_secret=clisec":            "clisec",
+		"session_id=sess-1":                   "sess-1",
+	}
+	for in, secret := range tests {
+		if got := Sanitize(in, 0); strings.Contains(got, secret) {
+			t.Errorf("%q leaked %q: %q", in, secret, got)
+		}
+	}
+}
+
+func TestSanitizeRedactsSignatureHeaderInEveryForm(t *testing.T) {
+	tests := []string{
+		"X-AccordRail-Signature-V1: t=1700000000,v1=deadbeef",
+		"[X-Accordrail-Signature-V1:[t=1700000000 v1=deadbeef]]",
+		`{"x-accordrail-signature-v1":"t=1,v1=deadbeef"}`,
+		"x-accordrail-signature-v1=t=1700000000,v1=deadbeef",
+	}
+	for _, in := range tests {
+		got := Sanitize(in, 0)
+		if strings.Contains(got, "deadbeef") {
+			t.Errorf("%q leaked the HMAC: %q", in, got)
+		}
+	}
+}
+
+func TestSanitizeRedactsEscapedAndUnbalancedBearer(t *testing.T) {
+	tests := []string{
+		`{"note":"retry with Bearer \"eyJhbGciOiJIUzI1NiJ9.x.y\""}`,
+		`Authorization: Bearer \"abc.def\"`,
+		`upstream said Bearer "abc.def.ghi`,
+		`upstream said Bearer abc.def.ghi`,
+	}
+	for _, in := range tests {
+		got := Sanitize(in, 0)
+		for _, secret := range []string{"eyJhbGciOiJIUzI1NiJ9", "abc.def"} {
+			if strings.Contains(got, secret) {
+				t.Errorf("%q leaked %q: %q", in, secret, got)
+			}
+		}
+	}
+}
+
+func TestSanitizeLeavesDiagnosticNamesAlone(t *testing.T) {
+	for _, in := range []string{
+		"signature-version=v4",
+		"signature_version=v4",
+		"credential-id=abc",
+		"token_count=42",
+		"request_id=01J0",
+	} {
+		if got := Sanitize(in, 0); got != in {
+			t.Errorf("Sanitize mangled %q into %q", in, got)
 		}
 	}
 }
