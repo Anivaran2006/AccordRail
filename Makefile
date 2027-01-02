@@ -5,7 +5,7 @@ GO_FILES := $(shell find services internal migrations -type f -name '*.go' -prin
 DATABASE_URL ?= postgres://accordrail:accordrail-local-only@localhost:5432/accordrail?sslmode=disable
 export DATABASE_URL
 
-.PHONY: help dev build test gofmt gofmt-check vet lint check frontend-install frontend-dev frontend-lint frontend-typecheck frontend-format-check frontend-build frontend-check db-up db-down migrate-up migrate-down compose-config shellcheck
+.PHONY: help dev build test gofmt gofmt-check vet lint check frontend-install frontend-dev frontend-lint frontend-typecheck frontend-format-check frontend-build frontend-check db-up db-down migrate-up migrate-down migrate-status migrate-verify migrate-backfill-checksums compose-config shellcheck
 
 help: ## Show available developer commands
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -66,6 +66,15 @@ migrate-up: ## Apply pending SQL migrations to DATABASE_URL
 
 migrate-down: ## Roll back the latest SQL migration
 	go run ./services/migrate down
+
+migrate-status: ## Show migration status without modifying the database
+	go run ./services/migrate status
+
+migrate-verify: ## Verify applied migration checksums without modifying the database
+	go run ./services/migrate verify
+
+migrate-backfill-checksums: ## Populate NULL checksums for legacy migration ledger rows
+	go run ./services/migrate backfill-checksums
 
 compose-config: ## Validate and print the resolved Compose configuration
 	docker compose config -q
