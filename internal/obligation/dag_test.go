@@ -91,8 +91,8 @@ func TestValidateDependencyGraphErrors(t *testing.T) {
 			wantContain: "a -> a",
 		},
 		{
-			name:        "two node cycle",
-			milestones:  base,
+			name:       "two node cycle",
+			milestones: base,
 			edges: []MilestoneEdge{
 				{FromMilestoneID: "a", ToMilestoneID: "b"},
 				{FromMilestoneID: "b", ToMilestoneID: "a"},
@@ -101,8 +101,8 @@ func TestValidateDependencyGraphErrors(t *testing.T) {
 			wantContain: "a -> b -> a",
 		},
 		{
-			name:        "three node cycle",
-			milestones:  base,
+			name:       "three node cycle",
+			milestones: base,
 			edges: []MilestoneEdge{
 				{FromMilestoneID: "a", ToMilestoneID: "b"},
 				{FromMilestoneID: "b", ToMilestoneID: "c"},
