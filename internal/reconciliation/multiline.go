@@ -2,6 +2,7 @@ package reconciliation
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -436,4 +437,31 @@ func validateMultiLine(in MultiLineInput) error {
 	}
 
 	return nil
+}
+
+func isCurrencyCode(code string) bool {
+	if len(code) != 3 {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] < 'A' || code[i] > 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+// multiply and add expect non-negative operands, which validateMultiLine guarantees.
+func multiply(a, b int64) (int64, error) {
+	if a != 0 && b > math.MaxInt64/a {
+		return 0, ErrOverflow
+	}
+	return a * b, nil
+}
+
+func add(a, b int64) (int64, error) {
+	if b > math.MaxInt64-a {
+		return 0, ErrOverflow
+	}
+	return a + b, nil
 }

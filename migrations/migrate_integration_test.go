@@ -126,9 +126,12 @@ func TestUpAndDownEmbeddedMigrationsCommit(t *testing.T) {
 	if err := Up(ctx, pool); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	wantBoth := []string{"0001_platform_metadata.up.sql", "0002_transactional_outbox.up.sql"}
-	if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, wantBoth) {
-		t.Fatalf("ledger after Up = %v, want %v", got, wantBoth)
+	versions, err := listUpMigrations(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, versions) {
+		t.Fatalf("ledger after Up = %v, want %v", got, versions)
 	}
 	for _, obj := range []string{"outbox_events", "idx_outbox_events_claimable", "idx_outbox_events_stale_lease"} {
 		if !objectExists(ctx, t, pool, obj) {
@@ -140,30 +143,46 @@ func TestUpAndDownEmbeddedMigrationsCommit(t *testing.T) {
 	if err := Up(ctx, pool); err != nil {
 		t.Fatalf("second Up() error = %v", err)
 	}
-	if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, wantBoth) {
-		t.Fatalf("ledger after second Up = %v, want %v", got, wantBoth)
+	if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, versions) {
+		t.Fatalf("ledger after second Up = %v, want %v", got, versions)
 	}
 
-	// First Down() rolls back 0002 completely.
+	rollbackToOutbox(t, pool, versions)
+	// The remaining two migrations create the metadata and outbox tables.
 	if err := Down(ctx, pool); err != nil {
-		t.Fatalf("first Down() error = %v", err)
+		t.Fatalf("outbox Down() error = %v", err)
 	}
-	wantOne := []string{"0001_platform_metadata.up.sql"}
-	if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, wantOne) {
-		t.Fatalf("ledger after first Down = %v, want %v", got, wantOne)
+	if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, versions[:1]) {
+		t.Fatalf("ledger after outbox Down = %v, want %v", got, versions[:1])
 	}
 	for _, obj := range []string{"outbox_events", "idx_outbox_events_claimable", "idx_outbox_events_stale_lease"} {
 		if objectExists(ctx, t, pool, obj) {
-			t.Fatalf("expected %s to be absent after first Down()", obj)
+			t.Fatalf("expected %s to be absent after outbox Down()", obj)
 		}
 	}
-
-	// Second Down() rolls back 0001.
 	if err := Down(ctx, pool); err != nil {
-		t.Fatalf("second Down() error = %v", err)
+		t.Fatalf("metadata Down() error = %v", err)
 	}
 	if got := ledgerVersions(ctx, t, pool); len(got) != 0 {
-		t.Fatalf("ledger after second Down = %v, want empty", got)
+		t.Fatalf("ledger after final Down = %v, want empty", got)
+	}
+}
+
+// Leave the transactional outbox at the head so its rollback and failpoints
+// are exercised even as new embedded migrations are added.
+func rollbackToOutbox(t *testing.T, pool *pgxpool.Pool, versions []string) {
+	t.Helper()
+	if len(versions) < 2 || versions[0] != "0001_platform_metadata.up.sql" || versions[1] != "0002_transactional_outbox.up.sql" {
+		t.Fatalf("missing metadata or outbox migration at start of ledger: %v", versions)
+	}
+	ctx := context.Background()
+	for i := len(versions) - 1; i >= 2; i-- {
+		if err := Down(ctx, pool); err != nil {
+			t.Fatalf("Down(%s): %v", versions[i], err)
+		}
+		if got := ledgerVersions(ctx, t, pool); !slices.Equal(got, versions[:i]) {
+			t.Fatalf("ledger after rolling back %s = %v, want %v", versions[i], got, versions[:i])
+		}
 	}
 }
 
@@ -259,6 +278,7 @@ func TestDownRollsBackAfterExecBeforeLedgerDelete(t *testing.T) {
 		t.Fatalf("Up() error = %v", err)
 	}
 
+	rollbackToOutbox(t, pool, ledgerVersions(ctx, t, pool))
 	sentinel := errors.New("failpoint after down exec")
 	err := down(ctx, pool, files, func(stage migrationStage, version string) error {
 		if stage == migrationAfterExec && version == "0002_transactional_outbox.up.sql" {
@@ -289,6 +309,7 @@ func TestDownRollsBackAfterLedgerDeleteBeforeCommit(t *testing.T) {
 		t.Fatalf("Up() error = %v", err)
 	}
 
+	rollbackToOutbox(t, pool, ledgerVersions(ctx, t, pool))
 	sentinel := errors.New("failpoint after ledger delete")
 	err := down(ctx, pool, files, func(stage migrationStage, version string) error {
 		if stage == migrationAfterLedger && version == "0002_transactional_outbox.up.sql" {

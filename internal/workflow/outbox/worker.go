@@ -105,20 +105,19 @@ func (noopMetrics) RecordOutboxOutcome(string, time.Duration) {}
 
 // Config configures the outbox worker claim loop.
 type Config struct {
-WorkerID            string
-BatchSize           int
-MaxConcurrency      int
-PollInterval        time.Duration
-LeaseDuration       time.Duration
-HandlerTimeout      time.Duration
-ShutdownGrace       time.Duration
-Retry               RetryPolicy
-Metrics             MetricsRecorder
-NotifyEnabled       bool
-NotifyChannel       string
-NotifyReconnectBase time.Duration
-NotifyReconnectMax  time.Duration
-}
+	WorkerID            string
+	BatchSize           int
+	MaxConcurrency      int
+	PollInterval        time.Duration
+	LeaseDuration       time.Duration
+	HandlerTimeout      time.Duration
+	ShutdownGrace       time.Duration
+	Retry               RetryPolicy
+	Metrics             MetricsRecorder
+	NotifyEnabled       bool
+	NotifyChannel       string
+	NotifyReconnectBase time.Duration
+	NotifyReconnectMax  time.Duration
 }
 
 // DefaultConfig returns safe default worker timings.
@@ -151,12 +150,12 @@ type eventStore interface {
 
 // Worker claims, dispatches, and acknowledges outbox events.
 type Worker struct {
-store         eventStore
-registry      *Registry
-logger        *slog.Logger
-metrics       MetricsRecorder
-cfg           Config
-notifyConnect notifyConnector
+	store         eventStore
+	registry      *Registry
+	logger        *slog.Logger
+	metrics       MetricsRecorder
+	cfg           Config
+	notifyConnect notifyConnector
 }
 
 // NewWorker validates configuration and constructs a Worker.
@@ -239,12 +238,12 @@ func newWorkerWithNotify(store eventStore, registry *Registry, logger *slog.Logg
 	}
 
 	return &Worker{
-<store:         store,
-registry:      registry,
-logger:        logger,
-metrics:       metricsRecorder,
-cfg:           cfg,
-notifyConnect: connect,
+		store:         store,
+		registry:      registry,
+		logger:        logger,
+		metrics:       metricsRecorder,
+		cfg:           cfg,
+		notifyConnect: connect,
 	}, nil
 }
 

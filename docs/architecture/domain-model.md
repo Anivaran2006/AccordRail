@@ -586,6 +586,8 @@ Each released rule set is a `RuleSet` registered under a fixed version, `v` foll
 
 `Replay` takes the `input` object of an encoded run and evaluates it under the version recorded there. The input and the run are encoded with `encoding/json` from structs, so field order is fixed, and the evaluation timestamp is stored in UTC. A replay request with an unknown field is rejected.
 
+The v1 replay format records each amount as integer `minor_units` and a `currency` code. Replay also accepts the shared money type’s decimal string `amount` with a currency. A single price cannot contain both forms. Re-encoding a v1 input always uses the original minor units so historical records remain reproducible.
+
 To introduce a new version:
 
 1. Add a type implementing `RuleSet` in its own file, and register it next to the earlier versions. Keep the earlier versions registered.

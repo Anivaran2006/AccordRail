@@ -25,6 +25,9 @@ func goldenRuns(t *testing.T) [][]byte {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Git can check out JSONL with CRLF. Compare every byte of each JSON
+	// record, excluding the line separator on either platform.
+	data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 	return bytes.Split(bytes.TrimSpace(data), []byte("\n"))
 }
 
@@ -82,6 +85,33 @@ func TestReplayNormalizesInput(t *testing.T) {
 		}
 		if got := request(t, run.Input); !bytes.Equal(got, want) {
 			t.Errorf("%s: input encoded as %s", name, got)
+		}
+	}
+}
+
+func TestReplayMoneyEncodings(t *testing.T) {
+	want := request(t, exactMatch())
+	decimal := bytes.Replace(want, []byte(`"minor_units":250,`), []byte(`"amount":"2.50",`), 1)
+	if bytes.Equal(decimal, want) {
+		t.Fatal("expected a recorded unit price of 250 minor units")
+	}
+	run, err := Replay(decimal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := request(t, run.Input); !bytes.Equal(got, want) {
+		t.Fatalf("re-encoded input = %s, want %s", got, want)
+	}
+	for _, replacement := range []string{
+		`"minor_units":250,"amount":"2.50",`,
+		`"minor_units":250,"extra":true,`,
+		`"minor_units":null,`,
+		`"minor_units":2.5,`,
+		``,
+	} {
+		invalid := bytes.Replace(want, []byte(`"minor_units":250,`), []byte(replacement), 1)
+		if _, err := Replay(invalid); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("price fields %q: got %v, want ErrInvalidInput", replacement, err)
 		}
 	}
 }

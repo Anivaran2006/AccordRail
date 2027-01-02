@@ -346,7 +346,7 @@ func TestWorkerNotifyWakesBeforePollIntervalAndDrainsListener(t *testing.T) {
 }
 
 func TestWorkerNotifyFallbackToPollingOnListenerFailure(t *testing.T) {
-	store := &fakeEventStore{pending: makeFakeEvents(1)}
+	store := &fakeEventStore{}
 	reg := NewRegistry()
 	handled := make(chan string, 1)
 	if err := reg.Register("test.event", HandlerFunc(func(ctx context.Context, event Event) error {
@@ -356,9 +356,10 @@ func TestWorkerNotifyFallbackToPollingOnListenerFailure(t *testing.T) {
 		t.Fatalf("Register() error = %v", err)
 	}
 
-	var connectCalls atomic.Int32
+	attempted := make(chan struct{})
+	var once sync.Once
 	connect := func(ctx context.Context) (notifyConn, error) {
-		connectCalls.Add(1)
+		once.Do(func() { close(attempted) })
 		return nil, errors.New("listener unavailable")
 	}
 
@@ -382,8 +383,20 @@ func TestWorkerNotifyFallbackToPollingOnListenerFailure(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	runDone := make(chan error, 1)
 	go func() { runDone <- w.Run(ctx) }()
+
+	// Queue work only after the listener starts. Otherwise the initial claim
+	// can finish the test before the connection failure is ever exercised.
+	select {
+	case <-attempted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("listener did not attempt to connect")
+	}
+	store.mu.Lock()
+	store.pending = makeFakeEvents(1)
+	store.mu.Unlock()
 
 	select {
 	case id := <-handled:
@@ -397,9 +410,6 @@ func TestWorkerNotifyFallbackToPollingOnListenerFailure(t *testing.T) {
 	cancel()
 	if err := <-runDone; err != nil {
 		t.Fatalf("Run() error = %v", err)
-	}
-	if connectCalls.Load() == 0 {
-		t.Fatal("expected listener connector to be invoked")
 	}
 }
 
